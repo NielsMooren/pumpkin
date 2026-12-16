@@ -862,6 +862,12 @@ impl Level {
             self.loaded_chunk_changes
                 .push(LoadedChunkChange::Loaded(pos));
         }
+        // Pending ticks restored from disk only reach the scheduler inside the chunk; the
+        // ticking loop walks `chunks_with_scheduled_ticks`, which is otherwise only filled
+        // by schedule_* calls.
+        if chunk.block_ticks.has_ticks() || chunk.fluid_ticks.has_ticks() {
+            self.chunks_with_scheduled_ticks.insert(pos);
+        }
         Some(f(&chunk))
     }
 
