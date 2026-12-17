@@ -6,8 +6,10 @@ use pumpkin_data::{
         WhiteWoolStairsLikeProperties,
     },
 };
-use pumpkin_gametest::{GameTestContext, GameTestResult, GameTestRotation};
+use pumpkin_gametest::{GameTestContext, GameTestError, GameTestResult, GameTestRotation};
+use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
 
 pub(super) async fn test_cobblestone_wall_connects_north_south_straight(
     test: GameTestContext,
@@ -259,13 +261,25 @@ pub(super) async fn test_farmland_turns_to_dirt_under_solid_block(
     let farm = BlockPos::new(1, 1, 1);
     let above = BlockPos::new(1, 2, 1);
     test.set_block_default(&farm, &Block::FARMLAND).await?;
+    let start = Vector3::new(1.5, 1.9375, 1.5);
+    let expected = test.absolute_vec(Vector3::new(1.5, 2.0, 1.5));
+    test.spawn_simulated_player("FarmlandStand", start, GameMode::Survival)
+        .await?;
     test.set_block_default(&above, &Block::STONE).await?;
 
     test.start_sequence()
         .then_idle(2)
-        .then_execute(
-            move |test| async move { test.assert_block_present(&farm, &Block::DIRT).await },
-        )
+        .then_execute(move |test| async move {
+            test.assert_block_present(&farm, &Block::DIRT).await?;
+            let pos = test
+                .simulated_player_position("FarmlandStand")
+                .await
+                .ok_or_else(|| GameTestError::World("Simulated player is missing".to_string()))?;
+            test.assert_true(
+                pos == expected,
+                format!("Expected entity raised to {expected:?}, got {pos:?}"),
+            )
+        })
         .then_succeed();
     Ok(())
 }

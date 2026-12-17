@@ -1,9 +1,14 @@
+use std::sync::Arc;
+
 use crate::block::{
     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
-    OnScheduledTickArgs, PathComputationType,
+    OnScheduledTickArgs, PathComputationType, push_entities_up,
 };
+use crate::world::World;
+use crate::world::game_event::GameEventContext;
 use pumpkin_data::{
     Block, BlockDirection, BlockState, BlockStateId,
+    game_event::GameEvent,
     tag::{self, Taggable},
 };
 use pumpkin_macros::pumpkin_block;
@@ -17,17 +22,14 @@ pub struct DirtPathBlock;
 
 impl BlockBehaviour for DirtPathBlock {
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
-        // TODO: push up entities
-        args.world.set_block_state(
-            args.position,
-            Block::DIRT.default_state.id,
-            BlockFlags::NOTIFY_ALL,
-        );
+        turn_to_base_block(args.world, args.position);
     }
 
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
+        let dirt = Block::DIRT.default_state;
         if !can_place_at(args.world, args.position) {
-            return Block::DIRT.default_state.id;
+            push_entities_up(args.world, args.block.default_state, dirt, args.position);
+            return dirt.id;
         }
 
         args.block.default_state.id
@@ -51,6 +53,20 @@ impl BlockBehaviour for DirtPathBlock {
     fn is_pathfindable(&self, _state: &BlockState, _computation_type: PathComputationType) -> bool {
         false
     }
+}
+
+/// Vanilla `PathBlock.turnToBaseBlock`: raises entities sitting on the taller dirt
+/// shape before the block change and reports the change game event.
+fn turn_to_base_block(world: &Arc<World>, pos: &BlockPos) {
+    let state = world.get_block_state(pos);
+    let dirt = Block::DIRT.default_state;
+    push_entities_up(world, state, dirt, pos);
+    world.set_block_state(pos, dirt.id, BlockFlags::NOTIFY_ALL);
+    world.emit_game_event_with_context(
+        GameEvent::BlockChange.name(),
+        pos.to_centered_f64(),
+        &GameEventContext::new(None, Some(dirt)),
+    );
 }
 
 fn can_place_at(world: &dyn BlockAccessor, block_pos: &BlockPos) -> bool {
