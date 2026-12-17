@@ -185,7 +185,11 @@ const fn apply_overload_skip(
     (schedule, None)
 }
 
-/// Vanilla `waitUntilNextTick` / `LockSupport.parkNanos`.
+/// Vanilla `MinecraftServer.waitForTasks` parks for at most a 100 µs slice. Parking for the
+/// remaining tick can oversleep when timers are coalesced, and catch-up ticks then run in a burst.
+const TICK_PARK_SLICE: Duration = Duration::from_micros(100);
+
+/// Vanilla `waitUntilNextTick` / `managedBlock` around `waitForTasks`.
 ///
 /// Vanilla drains its server-thread queue here (`pollTask`). there is no such queue:
 /// that work runs on the runtime and keeps going while this thread parks.
@@ -200,7 +204,8 @@ fn wait_until_next_tick(server: &Server, base: Instant, next_tick_nanos: i64) {
             return;
         }
 
-        std::thread::park_timeout(Duration::from_nanos(remaining as u64));
+        let wait = Duration::from_nanos(remaining as u64).min(TICK_PARK_SLICE);
+        std::thread::park_timeout(wait);
     }
 }
 
