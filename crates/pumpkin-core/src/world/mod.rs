@@ -45,6 +45,7 @@ pub mod portal;
 pub mod raid;
 pub mod random_sequences;
 pub mod redstone;
+pub mod sleep_status;
 pub mod stopwatches;
 pub mod time;
 pub(crate) mod vibration;
@@ -350,6 +351,7 @@ pub struct World {
     pub min_y: i32,
     /// The world's weather, including rain and thunder levels.
     pub weather: std::sync::Mutex<Weather>,
+    sleep_status: std::sync::Mutex<sleep_status::SleepStatus>,
     /// Block Behaviour
     pub block_registry: Arc<BlockRegistry>,
     pub server: Weak<Server>,
@@ -372,12 +374,12 @@ pub struct World {
     pub village_siege: village_siege::VillageSiege,
     /// Active raids in this world.
     pub raids: std::sync::Mutex<raid::Raids>,
-    /// Serializes `World::tick`'s `std::mem::take` window against `save_raids` snapshots,
+    /// Serializes `World::tick`'s `std::mem::take` window against `save_dimension_data` snapshots,
     /// `activate_entity_chunk` raider restoration, and active raid chunk retention.
     pub(crate) raids_tick_lock: std::sync::Mutex<()>,
-    /// Serializes `save_raids` snapshot capture and disk replacement so concurrent saves
+    /// Serializes `save_dimension_data` snapshot capture and disk replacement so concurrent saves
     /// cannot rename an older snapshot over a newer one.
-    raids_save_lock: tokio::sync::Mutex<()>,
+    dimension_data_save_lock: tokio::sync::Mutex<()>,
     /// End Dragon fight manager (only present in `THE_END` dimension).
     pub dragon_fight: Option<std::sync::Mutex<dragon_fight::DragonFight>>,
     pub spawn_state: ArcSwap<SpawnState>,
@@ -527,9 +529,6 @@ impl World {
         let folder = &level.level_folder;
         let portal_poi = portal::PortalPoiStorage::new(folder.poi_folder.clone());
         let poi_chunk_receiver = level.chunk_listener.add_global_chunk_listener();
-        let dragon_fight = (dimension.minecraft_name == Dimension::THE_END.minecraft_name)
-            .then(|| std::sync::Mutex::new(dragon_fight::DragonFight::new()));
-
         let custom_data_path = folder.root_folder.join("pumpkin_custom_data.nbt");
         let custom_data = if custom_data_path.exists()
             && let Ok(bytes) = std::fs::read(&custom_data_path)
@@ -549,6 +548,7 @@ impl World {
         });
 
         let dimension_folder = &folder.dim_folder;
+        let dragon_fight = dragon_fight::DragonFight::for_dimension(&level, &dimension);
         let forced_chunks: FxHashSet<_> =
             read_forced_chunks(dimension_folder).into_iter().collect();
         let raids = raid::Raids::from_save_data(read_raids(dimension_folder));
@@ -585,6 +585,7 @@ impl World {
             level_time: std::sync::Mutex::new(level_time),
             dimension,
             weather: std::sync::Mutex::new(Weather::new()),
+            sleep_status: std::sync::Mutex::new(sleep_status::SleepStatus::default()),
             block_registry,
             sea_level: generation_settings.sea_level,
             min_y: i32::from(generation_settings.shape.min_y),
@@ -603,7 +604,7 @@ impl World {
             village_siege: village_siege::VillageSiege::default(),
             raids: std::sync::Mutex::new(raids),
             raids_tick_lock: std::sync::Mutex::new(()),
-            raids_save_lock: tokio::sync::Mutex::new(()),
+            dimension_data_save_lock: tokio::sync::Mutex::new(()),
             dragon_fight,
             spawn_state: ArcSwap::new(Arc::new(SpawnState::empty())),
             natural_spawn_chunk_cache: std::sync::Mutex::new(NaturalSpawnChunkCache::default()),
@@ -913,6 +914,14 @@ impl World {
                 .keys()
                 .copied(),
         );
+        if let Some(fight) = &self.dragon_fight {
+            let fight = fight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if fight.has_players() {
+                forced_chunks.extend(fight.arena_chunks());
+            }
+        }
         let mut tracker = self
             .active_chunk_tracker
             .lock()
@@ -1050,7 +1059,13 @@ impl World {
                             .game_test_forced_chunks
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .contains_key(&pos);
+                            .contains_key(&pos)
+                        || world.dragon_fight.as_ref().is_some_and(|fight| {
+                            let fight = fight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            fight.has_players() && fight.arena_chunks().any(|chunk| chunk == pos)
+                        });
                     if still_forced {
                         world.activate_entity_chunk(&chunk);
                     }
@@ -1163,13 +1178,19 @@ impl World {
         dx <= radius && dz <= radius
     }
 
-    pub async fn shutdown(&self) {
-        self.save_forced_chunks().await;
-        self.save_raids().await;
-        let entities = self.entities.load_full();
-        self.save_entities_by_chunk(&entities, self.level.live_entity_chunk_positions(), false)
-            .await;
+    pub async fn shutdown(&self) -> Result<(), String> {
+        let result = self.save_for_shutdown().await;
+        self.close_storage().await;
+        result
+    }
 
+    pub(crate) async fn save_for_shutdown(&self) -> Result<(), String> {
+        self.save_forced_chunks().await;
+        // A disabled fight has no state to flush. Preserve its unreadable file on unload.
+        self.write_dimension_data(true).await
+    }
+
+    pub(crate) async fn close_storage(&self) {
         let chunks: Vec<Vector2<i32>> = self
             .block_entities
             .iter()
@@ -1247,7 +1268,7 @@ impl World {
         snapshot_chunks: impl IntoIterator<Item = Vector2<i32>>,
         unloading: bool,
     ) {
-        let mut groups: FxHashMap<Vector2<i32>, Vec<NbtCompound>> = FxHashMap::default();
+        let mut groups: FxHashMap<Vector2<i32>, (bool, Vec<NbtCompound>)> = FxHashMap::default();
         for entity in entities {
             let base_entity = entity.get_entity();
             if base_entity.is_removed() || is_saved_as_passenger(entity.as_ref()) {
@@ -1258,13 +1279,14 @@ impl World {
             groups
                 .entry(base_entity.chunk_pos.load())
                 .or_default()
+                .1
                 .push(nbt);
         }
         for pos in snapshot_chunks {
-            groups.entry(pos).or_default();
+            groups.entry(pos).or_default().0 = true;
         }
 
-        for (pos, records) in groups {
+        for (pos, (was_live, records)) in groups {
             let chunk = if records.is_empty() {
                 let Some(chunk) = self.level.get_entity_chunk_sync(&pos) else {
                     continue;
@@ -1281,7 +1303,8 @@ impl World {
             if !live && records.is_empty() {
                 continue;
             }
-            merge_entity_records(&mut data, live, records);
+            // Activation during the snapshot can publish entities absent from this list.
+            merge_entity_records(&mut data, live && was_live, records);
             chunk.mark_dirty(true);
             if unloading {
                 // The records are now authoritative, even while the chunk stays cached for I/O.
@@ -1805,11 +1828,15 @@ impl World {
 
     pub fn broadcast_system_message(&self, message: &TextComponent, overlay: bool) {
         let je_packet = CSystemChatMessage::new(message, overlay);
-        let be_packet = Self::component_to_bedrock_text(message);
+        let be_packet =
+            Self::component_to_bedrock_text(message, pumpkin_util::translation::Locale::EnUs);
         self.broadcast_editioned(&je_packet, &be_packet);
     }
 
-    fn component_to_bedrock_text(message: &TextComponent) -> SText<'static> {
+    pub(crate) fn component_to_bedrock_text(
+        message: &TextComponent,
+        locale: pumpkin_util::translation::Locale,
+    ) -> SText<'static> {
         match &*message.0.content {
             pumpkin_util::text::TextContent::Translate {
                 translate,
@@ -1817,17 +1844,17 @@ impl World {
                 with,
             } => {
                 let key = bedrock_translate.as_deref().unwrap_or(translate.as_ref());
-                let parameters = with
-                    .iter()
-                    .map(pumpkin_util::text::TextComponentBase::to_bedrock_string)
-                    .collect();
-                SText::translation(message.0.to_bedrock_translation_message(key), parameters)
+                if pumpkin_util::translation::has_bedrock_translation(key) {
+                    let parameters = with
+                        .iter()
+                        .map(pumpkin_util::text::TextComponentBase::to_bedrock_string)
+                        .collect();
+                    SText::translation(message.0.to_bedrock_translation_message(key), parameters)
+                } else {
+                    SText::system_message(message.0.to_bedrock_legacy(locale))
+                }
             }
-            _ => SText::system_message(
-                message
-                    .0
-                    .to_bedrock_legacy(pumpkin_util::translation::Locale::EnUs),
-            ),
+            _ => SText::system_message(message.0.to_bedrock_legacy(locale)),
         }
     }
 
@@ -2108,6 +2135,7 @@ impl World {
         target: Vector3<f64>,
         color: i32,
         duration: i32,
+        force: bool,
     ) {
         let mut data = Vec::with_capacity(33);
         data.extend_from_slice(&target.x.to_be_bytes());
@@ -2118,8 +2146,8 @@ impl World {
             return;
         }
         let packet = CParticle::new(
-            true,
-            true,
+            force,
+            force,
             position,
             Vector3::new(0.0, 0.0, 0.0),
             0.0,
@@ -2158,7 +2186,7 @@ impl World {
     ) {
         let mut data = Vec::new();
         if ItemStackSerializer::from(stack.clone())
-            .write(&mut data)
+            .write_template_with_version(&mut data, &CURRENT_MC_VERSION)
             .is_err()
         {
             return;
@@ -3135,6 +3163,14 @@ impl World {
                 if autosave > 0 && level_time.world_age % autosave == 0 {
                     self.level.should_save.store(true, Relaxed);
                     self.level.level_channel.notify();
+                    if self.dragon_fight.is_some() {
+                        let world = self.clone();
+                        self.level.spawn_task(async move {
+                            if let Err(error) = world.save_dimension_data(false).await {
+                                error!("Failed to autosave dimension: {error}");
+                            }
+                        });
+                    }
                 }
             }
             level_time.time_of_day
@@ -3163,9 +3199,7 @@ impl World {
             };
             level_time.send_time(self);
 
-            for player in self.players.load().iter() {
-                player.wake_up();
-            }
+            self.wake_up_all_players();
 
             if should_reset_weather {
                 let mut weather = self
@@ -3204,10 +3238,7 @@ impl World {
             self.pending_block_ticks_this_tick
                 .remove(&(pos, scheduled_block.id));
             let block = self.get_block(&pos);
-            // Bubble columns schedule their first tick while the block is still water.
-            let pending_bubble_column =
-                scheduled_block == &Block::BUBBLE_COLUMN && block == &Block::WATER;
-            if block.id != scheduled_block.id && !pending_bubble_column {
+            if block.id != scheduled_block.id {
                 continue;
             }
             if let Some(pumpkin_block) = self.block_registry.get_pumpkin_block(block.id) {
@@ -5720,6 +5751,7 @@ impl World {
                             new_list.push(player.clone());
                             new_list
                         });
+                        destination.update_sleeping_player_list();
                     }
 
                     (Some(destination), position, yaw, pitch)
@@ -5859,40 +5891,71 @@ impl World {
 
     /// Returns true if enough players are sleeping and we should skip the night.
     pub fn should_skip_night(&self) -> bool {
-        let players = self.players.load();
+        let percentage = self.players_sleeping_percentage();
+        let status = self
+            .sleep_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        status.are_enough_sleeping(percentage)
+            && status.are_enough_deep_sleeping(percentage, &self.players.load())
+    }
 
-        let eligible_players: Vec<_> = players
-            .iter()
-            .filter(|player| {
-                !player
-                    .sleeping_ignored
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            })
-            .collect();
-        let player_count = eligible_players.len();
-        let sleeping_player_count = eligible_players
-            .iter()
-            .filter(|player| {
-                player.is_sleeping() && player.get_sleep_timer() >= Player::FULL_SLEEP_TICKS
-            })
-            .count();
-        drop(players);
-
-        if player_count == 0 {
-            return false;
-        }
-
-        let sleep_percentage = self
-            .level_info
+    fn players_sleeping_percentage(&self) -> i64 {
+        self.level_info
             .load()
             .game_rules
             .players_sleeping_percentage
-            .clamp(0, 100);
-        let required_sleeping =
-            ((player_count as f64 * sleep_percentage as f64) / 100.0).ceil() as usize;
-        let required_sleeping = required_sleeping.max(1);
+    }
 
-        sleeping_player_count >= required_sleeping
+    /// Vanilla `ServerLevel.wakeUpAllPlayers`.
+    fn wake_up_all_players(&self) {
+        self.sleep_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_all_sleepers();
+        for player in self.players.load().iter() {
+            if player.is_sleeping() {
+                player.stop_sleep_in_bed(false, false);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn can_sleep_through_nights(&self) -> bool {
+        self.players_sleeping_percentage() <= 100
+    }
+
+    /// Recounts sleeping players and announces the change, as vanilla
+    /// `ServerLevel.updateSleepingPlayerList` does.
+    pub fn update_sleeping_player_list(&self) {
+        let players = self.players.load();
+        if players.is_empty() {
+            return;
+        }
+        let percentage = self.players_sleeping_percentage();
+        let message = {
+            let mut status = self
+                .sleep_status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !status.update(&players) || !self.can_sleep_through_nights() {
+                return;
+            }
+            if status.are_enough_sleeping(percentage) {
+                TextComponent::translate(translation::java::SLEEP_SKIPPING_NIGHT, [])
+            } else {
+                TextComponent::translate(
+                    translation::java::SLEEP_PLAYERS_SLEEPING,
+                    [
+                        TextComponent::text(status.amount_sleeping().to_string()),
+                        TextComponent::text(status.sleepers_needed(percentage).to_string()),
+                    ],
+                )
+            }
+        };
+        for player in players.iter() {
+            player.send_system_message_raw(&message, true);
+        }
     }
 
     // NOTE: This function doesn't actually await on anything, it just spawns two tokio tasks
@@ -6088,6 +6151,10 @@ impl World {
             }
         }
         chunk.live.store(true, Ordering::Release);
+        // An in-flight save may still need the dormant records or be flushing them.
+        if self.dimension_data_save_lock.try_lock().is_err() {
+            *data = entity_nbts;
+        }
         Some(entities)
     }
 
@@ -6114,6 +6181,11 @@ impl World {
     ) -> bool {
         self.plugin_event(event)
             .is_some_and(|event| event.cancelled())
+    }
+
+    pub(crate) fn get_entity_or_part(&self, id: i32) -> Option<Arc<dyn EntityBase>> {
+        self.get_entity_by_id(id)
+            .or_else(|| self.entity_index.part_by_id(&self.entities.load_full(), id))
     }
 
     /// Gets an entity by an entity id
@@ -6463,6 +6535,7 @@ impl World {
             new_list.push(player.clone());
             new_list
         });
+        self.update_sleeping_player_list();
         // Entity tracking starts in the spawn path, after the tab list reached viewers.
         if matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
             Self::with_player_list_entry(player, |java, bedrock| {
@@ -6676,6 +6749,7 @@ impl World {
                     }
                 }
             }
+            self.update_sleeping_player_list();
         }
         removed_player
     }
@@ -6959,18 +7033,26 @@ impl World {
 
     /// Returns whether this call claimed the entity's removal.
     pub(crate) fn discard_entity(&self, entity: &dyn EntityBase) -> bool {
+        self.remove_entity_with_reason(entity, RemovalReason::Discarded)
+    }
+
+    pub(crate) fn remove_entity_with_reason(
+        &self,
+        entity: &dyn EntityBase,
+        reason: RemovalReason,
+    ) -> bool {
         // Entity::remove passes its base projection; retain the registered living owner.
         let registered = self.get_entity_by_id(entity.get_entity().entity_id);
         let entity = registered.as_deref().unwrap_or(entity);
         let base_entity = entity.get_entity();
         if base_entity
             .removal_reason
-            .compare_exchange(None, Some(RemovalReason::Discarded))
+            .compare_exchange(None, Some(reason))
             .is_err()
         {
             return false;
         }
-        entity.on_remove(RemovalReason::Discarded);
+        entity.on_remove(reason);
         base_entity.removed.store(true, Ordering::Release);
 
         if let Some(vehicle) = base_entity.get_vehicle() {
@@ -7028,6 +7110,8 @@ impl World {
         self: &Arc<Self>,
         chunks: impl IntoIterator<Item = impl std::borrow::Borrow<Vector2<i32>>>,
     ) {
+        // A snapshot must see the entities either in the registry or in the chunk records.
+        let save_guard = self.dimension_data_save_lock.lock().await;
         let active = self
             .active_chunks
             .read()
@@ -7060,6 +7144,7 @@ impl World {
 
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;
+        drop(save_guard);
 
         for entity in entities_to_remove {
             let base = entity.get_entity();
@@ -10046,8 +10131,126 @@ impl World {
         }
     }
 
-    async fn save_raids(&self) {
-        let _save_guard = self.raids_save_lock.lock().await;
+    async fn snapshot_entities(
+        &self,
+        save_all_entities: bool,
+        arena: &[Vector2<i32>],
+    ) -> Result<(), String> {
+        if !save_all_entities && arena.is_empty() {
+            return Ok(());
+        }
+        let positions: FxHashSet<_> = arena.iter().copied().collect();
+        let live_chunks = || -> FxHashSet<_> {
+            if save_all_entities {
+                self.level
+                    .live_entity_chunk_positions()
+                    .into_iter()
+                    .collect()
+            } else {
+                positions
+                    .iter()
+                    .copied()
+                    .filter(|pos| {
+                        self.level
+                            .get_entity_chunk_sync(pos)
+                            .is_some_and(|chunk| chunk.is_live_for_save())
+                    })
+                    .collect()
+            }
+        };
+        // Validate the live set around the registry read, before writing any records.
+        // An entity can move across chunks, so retry the entire scope together.
+        let mut live = live_chunks();
+        let mut retried = false;
+        let entities = loop {
+            let entities = self.entities.load_full();
+            let current = live_chunks();
+            if current.is_subset(&live) {
+                break entities;
+            }
+            // A full save may be the last one before storage closes. Only
+            // periodic arena saves can defer the snapshot to a later tick.
+            if retried && !save_all_entities {
+                return Err("Entity chunks activated during both save attempts".into());
+            }
+            retried = true;
+            live = current;
+            tokio::task::yield_now().await;
+        };
+
+        if save_all_entities {
+            self.save_entities_by_chunk(&entities, live, false).await;
+        } else {
+            let arena_entities: Vec<_> = entities
+                .iter()
+                .filter(|e| positions.contains(&e.get_entity().chunk_pos.load()))
+                .cloned()
+                .collect();
+            self.save_entities_by_chunk(&arena_entities, live, false)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn snapshot_dragon_fight(
+        &self,
+        save_all_entities: bool,
+    ) -> Result<Option<NbtCompound>, String> {
+        let Some(mutex) = &self.dragon_fight else {
+            self.snapshot_entities(save_all_entities, &[]).await?;
+            return Ok(None);
+        };
+        let lock = || {
+            mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        // A crystal removal can invalidate the first snapshot. Retry once for the
+        // aborted ritual, but never wait on a plugin that is itself calling save-all.
+        for _ in 0..2 {
+            let (revision, data, arena) = {
+                let fight = lock();
+                if fight.arena_updates != 0 {
+                    return Err("Dragon arena update in progress".into());
+                }
+                let arena = if fight.is_respawning() || fight.arena_revision != 0 {
+                    fight.arena_chunks().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                (fight.arena_revision, fight.save(), arena)
+            };
+            self.snapshot_entities(save_all_entities, &arena).await?;
+            if !arena.is_empty() {
+                self.level
+                    .save_chunk_snapshot(&arena)
+                    .await
+                    .map_err(|err| format!("Failed to save dragon arena: {err}"))?;
+            }
+            let mut fight = lock();
+            if fight.arena_revision == revision && fight.arena_updates == 0 {
+                fight.arena_revision = 0;
+                if !fight.is_respawning() {
+                    fight.respawn_crystals.clear();
+                }
+                return Ok(Some(data));
+            }
+        }
+        Err("Dragon arena changed during save".into())
+    }
+
+    async fn save_dimension_data(&self, save_all_entities: bool) -> Result<(), String> {
+        self.write_dimension_data(save_all_entities).await?;
+        if self.dragon_fight.is_none()
+            && self.dimension.minecraft_name == Dimension::THE_END.minecraft_name
+        {
+            return Err("Dragon fight disabled because its save could not be loaded".into());
+        }
+        Ok(())
+    }
+
+    async fn write_dimension_data(&self, save_all_entities: bool) -> Result<(), String> {
+        let _save_guard = self.dimension_data_save_lock.lock().await;
         let raids_data = {
             let _raids_tick = self
                 .raids_tick_lock
@@ -10058,24 +10261,28 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .to_save_data()
         };
+        let snapshot = self.snapshot_dragon_fight(save_all_entities).await;
         let folder = self.level.level_folder.dim_folder.clone();
-        match tokio::task::spawn_blocking(move || {
-            pumpkin_world::world_info::data_files::write_raids(&folder, &raids_data)
+        tokio::task::spawn_blocking(move || {
+            let raids = pumpkin_world::world_info::data_files::write_raids(&folder, &raids_data)
+                .map_err(|err| format!("Failed to save raids: {err}"));
+            if let Some(data) = snapshot? {
+                pumpkin_world::world_info::data_files::write_saved_data(
+                    &folder,
+                    dragon_fight::SAVE_FILE,
+                    data,
+                )
+                .map_err(|err| format!("Failed to save dragon fight: {err}"))?;
+            }
+            raids
         })
         .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!("Failed to save raids: {error}"),
-            Err(error) => warn!("Failed to save raids: {error}"),
-        }
+        .map_err(|err| format!("Dimension save task failed: {err}"))?
     }
 
-    pub async fn save(&self) {
+    pub async fn save(&self) -> Result<(), String> {
         self.save_forced_chunks().await;
-        self.save_raids().await;
-        let entities = self.entities.load_full();
-        self.save_entities_by_chunk(&entities, self.level.live_entity_chunk_positions(), false)
-            .await;
+        let result = self.save_dimension_data(true).await;
 
         let chunks: Vec<Vector2<i32>> = self
             .block_entities
@@ -10111,12 +10318,14 @@ impl World {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.level.level_channel.notify();
 
+        result?;
         let save_event = crate::plugin::api::events::world::world_save::WorldSaveEvent::new(
             format!("{:?}", self.dimension),
         );
         if let Some(server) = self.server.upgrade() {
             server.plugin_manager.fire(&server, save_event).await;
         }
+        Ok(())
     }
 
     pub fn set_custom_data(&self, namespace: &str, key: &str, value: pumpkin_nbt::tag::NbtTag) {
@@ -12349,8 +12558,19 @@ mod tests {
         let uuid = cow.get_entity().entity_uuid;
         world.spawn_entity_non_save(cow);
 
-        // Pause the unload at the first read of the uncached entity chunk.
+        let save = world.dimension_data_save_lock.lock().await;
         let mut unload = std::pin::pin!(world.remove_entities_in_chunks([pos]));
+        assert!(futures::poll!(&mut unload).is_pending());
+        assert!(
+            world
+                .entities
+                .load()
+                .iter()
+                .any(|e| e.get_entity().entity_uuid == uuid)
+        );
+        drop(save);
+
+        // Pause the unload at the first read of the uncached entity chunk.
         assert!(futures::poll!(&mut unload).is_pending());
         world.level.mark_chunks_as_newly_watched(&[pos]);
         world.level.spawn_entity_generation(pos);
@@ -12945,7 +13165,7 @@ mod tests {
         world.add_block_entity(chest.clone());
 
         // Persist the initial empty chest so `chunk.is_dirty()` becomes false.
-        world.save().await;
+        world.save().await?;
         wait_until(std::time::Duration::from_secs(5), || {
             world
                 .level
@@ -12990,6 +13210,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dragon_fight_periodic_autosave() -> Result<(), Box<dyn std::error::Error>> {
+        use super::dragon_fight::SAVE_FILE;
+        use crate::entity::ai::test_support::world_in_dimension;
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_world::world_info::data_files::{minecraft_data_dir, read_saved_data};
+
+        let folder = tempfile::tempdir()?;
+        let world = world_in_dimension(&folder, Dimension::THE_END);
+        world
+            .dragon_fight
+            .as_ref()
+            .ok_or("missing fight")?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .previously_killed = true;
+        world
+            .level_time
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .world_age = world.level.autosave_ticks as i64 - 1;
+        world.tick_environment();
+
+        let end = &world.level.level_folder.dim_folder;
+        let path = minecraft_data_dir(end).join(SAVE_FILE);
+        wait_until(std::time::Duration::from_secs(5), || path.exists()).await?;
+        let saved = read_saved_data(end, SAVE_FILE)?.ok_or("missing fight save")?;
+        assert_eq!(saved.get_bool("previously_killed"), Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn chest_items_persist_on_autosave_when_only_chest_modified()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::block::entities::{BlockEntity, chest::ChestBlockEntity};
@@ -13013,7 +13264,7 @@ mod tests {
 
         let chest = Arc::new(ChestBlockEntity::new(chest_pos));
         world.add_block_entity(chest.clone());
-        world.save().await;
+        world.save().await?;
         wait_until(std::time::Duration::from_secs(5), || {
             world
                 .level
@@ -13092,7 +13343,7 @@ mod tests {
 
         let chest = Arc::new(ChestBlockEntity::new(chest_pos));
         world.add_block_entity(chest.clone());
-        world.save().await;
+        world.save().await?;
         wait_until(std::time::Duration::from_secs(5), || {
             world
                 .level
@@ -13124,7 +13375,7 @@ mod tests {
         assert_eq!(stack.item_count, 5);
 
         for w in server.worlds.load().iter() {
-            w.shutdown().await;
+            w.shutdown().await?;
         }
         Ok(())
     }
