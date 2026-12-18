@@ -1,4 +1,4 @@
-use pumpkin_data::{BlockDirection, BlockState};
+use pumpkin_data::{BlockDirection, BlockState, fluid::Fluid};
 use pumpkin_util::{math::position::BlockPos, random::RandomGenerator};
 
 use crate::generation::proto_chunk::GenerationCache;
@@ -132,8 +132,20 @@ impl SpringFeatureFeature {
         }
         if valid == self.rock_count && air == self.hole_count {
             chunk.set_block_state(&pos.0, self.state);
+            self.schedule_fluid_tick(chunk, &pos);
             return true;
         }
         false
+    }
+
+    fn schedule_fluid_tick<T: GenerationCache>(&self, chunk: &mut T, pos: &BlockPos) {
+        if self.state.is_liquid() {
+            chunk.get_center_chunk_mut().schedule_fluid_tick(
+                pos.0.x,
+                pos.0.y,
+                pos.0.z,
+                Fluid::of_block_state(self.state.id),
+            );
+        }
     }
 }
