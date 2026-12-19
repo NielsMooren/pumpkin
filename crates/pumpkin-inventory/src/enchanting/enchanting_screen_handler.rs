@@ -402,7 +402,7 @@ impl ScreenHandler for EnchantingTableScreenHandler {
         true
     }
 
-    fn quick_move(&mut self, player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
+    fn quick_move(&mut self, _player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
         let mut stack_left = ItemStack::EMPTY.clone();
         let slot = self.get_behaviour().slots[slot_index as usize].clone();
 
@@ -437,9 +437,6 @@ impl ScreenHandler for EnchantingTableScreenHandler {
             } else {
                 slot.set_stack(slot_stack);
             }
-
-            // CRITICAL FIX: Ensure the client is notified when shift-clicking items into the slots
-            self.update_enchantments(player);
         }
 
         stack_left
@@ -452,8 +449,12 @@ impl ScreenHandler for EnchantingTableScreenHandler {
         action_type: pumpkin_protocol::java::server::play::SlotActionType,
         player: &dyn InventoryPlayer,
     ) {
+        let item_before = self.inventory.get_stack(0);
+        let lapis_before = self.inventory.get_stack(1);
         self.internal_on_slot_click(slot_index, button, action_type, player);
-        if slot_index == 0 || slot_index == 1 {
+        if !item_before.are_equal(&self.inventory.get_stack(0))
+            || !lapis_before.are_equal(&self.inventory.get_stack(1))
+        {
             self.update_enchantments(player);
         }
     }
@@ -467,5 +468,83 @@ mod tests {
     fn lapis_slot_only_accepts_lapis_lazuli() {
         assert!(is_lapis(&ItemStack::new(1, &Item::LAPIS_LAZULI)));
         assert!(!is_lapis(&ItemStack::new(1, &Item::DIRT)));
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+    use crate::SimpleInventory;
+    use crate::entity_equipment::EntityEquipment;
+    use crate::screen_handler::InventoryPlayer;
+    use pumpkin_data::data_component_impl::EquipmentSlot;
+    use pumpkin_data::item::Item;
+    use pumpkin_data::sound::Sound;
+    use pumpkin_data::statistic::StatisticCategory;
+    use pumpkin_protocol::java::client::play::{
+        CSetContainerContent, CSetContainerProperty, CSetContainerSlot, CSetCursorItem,
+        CSetPlayerInventory, CSetSelectedSlot,
+    };
+    use pumpkin_protocol::java::server::play::SlotActionType;
+
+    struct TestPlayer {
+        inventory: Arc<PlayerInventory>,
+    }
+
+    impl InventoryPlayer for TestPlayer {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn drop_item(&self, _: ItemStack, _: bool) {}
+        fn get_inventory(&self) -> Arc<PlayerInventory> {
+            self.inventory.clone()
+        }
+        fn has_infinite_materials(&self) -> bool {
+            false
+        }
+        fn is_creative(&self) -> bool {
+            false
+        }
+        fn experience_level(&self) -> i32 {
+            100
+        }
+        fn add_experience_levels(&self, _: i32) {}
+        fn enchantment_seed(&self) -> i32 {
+            12345
+        }
+        fn set_enchantment_seed(&self, _: i32) {}
+        fn enqueue_inventory_packet(&self, _: &CSetContainerContent, _: Option<WindowType>) {}
+        fn enqueue_slot_packet(&self, _: &CSetContainerSlot, _: Option<WindowType>, _: usize) {}
+        fn enqueue_cursor_packet(&self, _: &CSetCursorItem) {}
+        fn enqueue_property_packet(&self, _: &CSetContainerProperty, _: Option<WindowType>) {}
+        fn enqueue_slot_set_packet(&self, _: &CSetPlayerInventory) {}
+        fn enqueue_set_held_item_packet(&self, _: &CSetSelectedSlot) {}
+        fn enqueue_equipment_change(&self, _: &EquipmentSlot, _: &ItemStack) {}
+        fn award_experience(&self, _: i32) {}
+        fn increment_stat(&self, _: StatisticCategory, _: i32, _: i32) {}
+        fn play_block_sound(&self, _: Sound, _: f32) {}
+    }
+
+    #[test]
+    fn dragging_item_into_slot_updates_enchantments() {
+        let inventory = Arc::new(PlayerInventory::new(
+            Arc::new(std::sync::Mutex::new(EntityEquipment::new())),
+            Arc::new(crate::build_equipment_slots()),
+        ));
+        inventory.set_stack(9, ItemStack::new(1, &Item::DIAMOND_SWORD));
+        let player = TestPlayer {
+            inventory: inventory.clone(),
+        };
+        let enchant_inventory: Arc<dyn Inventory> = Arc::new(SimpleInventory::new(2));
+        let mut handler =
+            EnchantingTableScreenHandler::new(4, &inventory, &enchant_inventory, 12345, 12);
+
+        handler.on_slot_click(2, 0, SlotActionType::Pickup, &player);
+        handler.on_slot_click(-999, 0, SlotActionType::QuickCraft, &player);
+        handler.on_slot_click(0, 1, SlotActionType::QuickCraft, &player);
+        handler.on_slot_click(-999, 2, SlotActionType::QuickCraft, &player);
+
+        assert_eq!(handler.inventory.get_stack(0).item, &Item::DIAMOND_SWORD);
+        assert!(handler.level_requirements[0] > 0);
     }
 }
