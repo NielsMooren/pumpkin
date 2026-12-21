@@ -9,6 +9,9 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
 
+/// Vanilla `DataFixTypes.ADVANCEMENTS` starts at this data version.
+const MINIMUM_ADVANCEMENT_DATA_VERSION: i32 = 1343;
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Progress {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -75,7 +78,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<BTreeMap<Identifier, Progress>, Adv
         serde_json::from_slice(bytes).map_err(AdvancementDataError::Json)?;
     if json.get("DataVersion").is_some() {
         let file: VanillaFile = serde_json::from_value(json).map_err(AdvancementDataError::Json)?;
-        if file.data_version != WORLD_VERSION {
+        if !(MINIMUM_ADVANCEMENT_DATA_VERSION..=WORLD_VERSION).contains(&file.data_version) {
             return Err(AdvancementDataError::Version(file.data_version));
         }
         return Ok(file.progress);

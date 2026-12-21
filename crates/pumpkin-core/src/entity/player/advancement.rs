@@ -903,6 +903,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn older_advancement_data_version_is_upgraded_on_save() {
+        let temp_dir = tempdir().unwrap();
+        let manager = Arc::new(AdvancementManager::new(temp_dir.path(), true, true));
+        let mut pa = PlayerAdvancement::new(manager, Uuid::new_v4());
+        std::fs::write(
+            &pa.path,
+            format!(
+                r#"{{
+  "minecraft:story/root": {{
+    "criteria": {{"crafting_table": "2026-12-16 02:05:20 +0100"}},
+    "done": true
+  }},
+  "DataVersion": {}
+}}"#,
+                pumpkin_data::game_version::WORLD_VERSION - 5
+            ),
+        )
+        .unwrap();
+
+        pa.load().unwrap();
+        assert!(
+            pa.progress
+                .map
+                .get(Advancement::STORY_ROOT)
+                .is_some_and(AdvancementProgress::is_done)
+        );
+        pa.save().await.unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pa.path).unwrap()).unwrap();
+        assert_eq!(
+            json["DataVersion"],
+            pumpkin_data::game_version::WORLD_VERSION
+        );
+    }
+
+    #[tokio::test]
     async fn vanilla_advancements_round_trip_with_unloaded_progress() {
         let dir = tempdir().unwrap();
         let manager = Arc::new(AdvancementManager::new(dir.path(), true, true));
