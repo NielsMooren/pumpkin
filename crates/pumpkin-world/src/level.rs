@@ -61,6 +61,11 @@ pub trait ChunkSaveHook: Send + Sync {
     fn before_world_save(&self) {}
 }
 
+/// Observes chunk generation stages from worker threads.
+pub trait ChunkGenerationHook: Send + Sync {
+    fn on_chunk_generation(&self, stage: &'static str, duration: Duration);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedChunkChange {
     Loaded(Vector2<i32>),
@@ -85,6 +90,8 @@ pub struct Level {
     biome_zoom_seed: i64,
     pub world_portal: ArcSwap<Option<Arc<dyn WorldPortalExt>>>,
     pub chunk_save_hook: ArcSwap<Option<Weak<dyn ChunkSaveHook>>>,
+    pub chunk_generation_hook: ArcSwap<Option<Weak<dyn ChunkGenerationHook>>>,
+    pub(crate) active_generation_tasks: AtomicU64,
     pub level_folder: Arc<LevelFolder>,
     pub lighting_config: LightingEngineConfig,
 
@@ -442,6 +449,8 @@ impl Level {
             biome_zoom_seed: crate::biome::hash_seed(seed.0),
             world_portal: ArcSwap::new(Arc::new(None)),
             chunk_save_hook: ArcSwap::new(Arc::new(None)),
+            chunk_generation_hook: ArcSwap::new(Arc::new(None)),
+            active_generation_tasks: AtomicU64::new(0),
             world_gen: ArcSwap::new(world_gen),
             level_folder,
             lighting_config: level_config.lighting,
@@ -498,6 +507,19 @@ impl Level {
             .as_ref()
             .as_ref()
             .and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn chunk_generation_hook(&self) -> Option<Arc<dyn ChunkGenerationHook>> {
+        self.chunk_generation_hook
+            .load()
+            .as_ref()
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
+    #[must_use]
+    pub fn active_generation_count(&self) -> u64 {
+        self.active_generation_tasks.load(Ordering::Relaxed)
     }
 
     pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) {

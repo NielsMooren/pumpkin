@@ -64,6 +64,26 @@ impl From<u8> for StagedChunkEnum {
     }
 }
 
+impl StagedChunkEnum {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Empty => "empty",
+            Self::Biomes => "biomes",
+            Self::StructureStart => "structure_start",
+            Self::StructureReferences => "structure_references",
+            Self::Noise => "noise",
+            Self::Surface => "surface",
+            Self::Carvers => "carvers",
+            Self::Features => "features",
+            Self::Lighting => "lighting",
+            Self::Spawn => "spawn",
+            Self::Full => "full",
+        }
+    }
+}
+
 impl From<ChunkStatus> for StagedChunkEnum {
     fn from(status: ChunkStatus) -> Self {
         match status {

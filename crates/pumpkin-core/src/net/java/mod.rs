@@ -93,6 +93,7 @@ use crate::net::chunk_sender::{ChunkSendOutcome, DeliveryFailure};
 use crate::net::{
     ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig, decrement_pending_bytes,
 };
+use crate::observability::ServerMetrics;
 use crate::plugin::api::events::world::chunk_send::ChunkSend;
 use crate::plugin::player::player_custom_payload::PlayerCustomPayloadEvent;
 use crate::plugin::server::packet::PacketSentEvent;
@@ -195,6 +196,8 @@ pub struct JavaClient {
     outgoing_packet_queue_recv: Option<UnboundedReceiver<OutgoingPacket>>,
     /// Tracks total buffered payload bytes in the outgoing queue.
     pub pending_bytes: Arc<AtomicUsize>,
+    /// Metrics used by the packet and connection paths (no-op until installed by the server).
+    metrics: Arc<ServerMetrics>,
     /// The packet encoder for outgoing packets.
     network_writer: std::sync::Mutex<Option<TCPNetworkEncoder<BufWriter<JavaWriteHalf>>>>,
     /// The packet decoder for incoming packets.
@@ -274,6 +277,7 @@ impl JavaClient {
             outgoing_packet_queue_send: send,
             outgoing_packet_queue_recv: Some(recv),
             pending_bytes: Arc::new(AtomicUsize::new(0)),
+            metrics: Arc::new(ServerMetrics::noop()),
             version: pending.version,
             network_writer: std::sync::Mutex::new(Some(pending.network_writer)),
             network_reader: std::sync::Mutex::new(Some(pending.network_reader)),
@@ -298,6 +302,13 @@ impl JavaClient {
             suspend_flushing: Arc::new(AtomicBool::new(false)),
             writer_in_transform: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Installs the server's metric handles on this client.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<ServerMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Vanilla `ServerCommonPacketListenerImpl.suspendFlushing`.
@@ -360,8 +371,12 @@ impl JavaClient {
             }
         };
         self.last_packet_time.store(Instant::now());
+        server
+            .metrics
+            .record_packet_received("java", packet.payload.len());
 
         if !self.packet_limiter.check_packet() {
+            server.metrics.record_rate_limited("java");
             warn!(
                 "Client {} ({}) exceeded packet rate limit (rate: {}/s)",
                 self.id,
@@ -414,6 +429,7 @@ impl JavaClient {
         let spawn_timeout = tokio::time::sleep_until(deadline);
         tokio::pin!(packets, spawn, spawn_timeout, keep_alives);
         let mut joining = true;
+        let spawn_started = Instant::now();
         let mut buffered = Vec::new();
         let mut buffered_bytes = 0;
 
@@ -428,6 +444,7 @@ impl JavaClient {
                 biased;
                 () = server.stop_token.cancelled(), if joining => break None,
                 () = &mut spawn_timeout, if joining => {
+                    server.metrics.record_connection_timeout("java", "join_timeout");
                     break Some(timeout_reason());
                 }
                 spawned = &mut spawn, if joining => {
@@ -435,6 +452,9 @@ impl JavaClient {
                         return;
                     }
                     joining = false;
+                    server
+                        .metrics
+                        .record_spawn_duration("java", spawn_started.elapsed());
                     if self.spawn_pending.swap(false, Ordering::AcqRel) {
                         self.last_packet_time.store(Instant::now());
                     }
@@ -444,6 +464,7 @@ impl JavaClient {
                 }
                 () = self.close_token.cancelled() => break None,
                 () = &mut keep_alives, if !joining => {
+                    server.metrics.record_connection_timeout("java", "keep_alive");
                     break Some(timeout_reason());
                 }
                 result = packets.next() => {
@@ -953,6 +974,7 @@ impl JavaClient {
     /// `false` once the writer is gone. Then the connection is closed.
     fn queue_outgoing(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
         if self.outgoing_packet_queue_send.send(packet).is_ok() {
+            self.metrics.record_packet_sent("java", packet_len);
             return true;
         }
         decrement_pending_bytes(&self.pending_bytes, packet_len);
@@ -1012,6 +1034,8 @@ impl JavaClient {
                     "Disconnect packet for client {} dropped: outgoing packet queue closed",
                     self.id
                 );
+            } else {
+                self.metrics.record_packet_sent("java", packet_len);
             }
         }
         let reason_text = reason.clone().get_text();

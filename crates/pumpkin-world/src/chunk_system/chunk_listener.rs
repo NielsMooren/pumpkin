@@ -65,6 +65,14 @@ impl ChunkListener {
         rx
     }
 
+    #[must_use]
+    pub fn pending_requests(&self) -> usize {
+        self.single
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     pub(super) fn has_pending_requests(&self) -> bool {
         !self
             .single

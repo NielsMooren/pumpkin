@@ -2071,8 +2071,14 @@ impl Server {
                 self.sync_game_time();
                 self.tick_players_and_network();
             }
+            let flush_started = std::time::Instant::now();
             self.flush_pending_block_updates();
+            self.metrics
+                .record_server_tick_phase("block_updates", flush_started.elapsed());
+            let resume_started = std::time::Instant::now();
             Self::resume_player_flushes(&suspended);
+            self.metrics
+                .record_server_tick_phase("flush", resume_started.elapsed());
         });
     }
 
@@ -2085,6 +2091,7 @@ impl Server {
     /// Ticks essential server functions that must run even when the game is frozen.
     /// This includes player ticking (network, keep-alives) and flushing world updates to clients.
     pub fn tick_players_and_network(self: &Arc<Self>) {
+        let started = std::time::Instant::now();
         let worlds = self.worlds.load();
 
         for world in worlds.iter() {
@@ -2101,32 +2108,56 @@ impl Server {
                 player.tick(self);
             });
         }
+        self.metrics
+            .record_server_tick_phase("players_network", started.elapsed());
     }
 
     /// Ticks the game logic for all worlds. This is the part that is affected by `/tick freeze`.
     pub fn tick_worlds(self: &Arc<Self>) {
+        let total_started = std::time::Instant::now();
         let source = crate::command::CommandSender::Console
             .into_source(self)
             .with_silent();
+        let started = std::time::Instant::now();
         let _ = self
             .datapack_manager
             .execute_function(self, &source, "#minecraft:tick");
+        self.metrics
+            .record_server_tick_phase("datapack_tick", started.elapsed());
 
+        let started = std::time::Instant::now();
         self.plugin_manager.tick_loaders(self);
+        self.metrics
+            .record_server_tick_phase("plugins", started.elapsed());
+
+        let started = std::time::Instant::now();
         self.scheduled_functions.tick(
             self,
             self.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
         );
+        self.metrics
+            .record_server_tick_phase("scheduled_functions", started.elapsed());
 
+        let started = std::time::Instant::now();
         self.sync_game_time();
+        self.metrics
+            .record_server_tick_phase("game_time", started.elapsed());
 
         let worlds = self.worlds.load();
+        let started = std::time::Instant::now();
         worlds.par_iter().for_each(|world| {
             world.tick(self);
         });
+        self.metrics
+            .record_server_tick_phase("world_ticks", started.elapsed());
 
         // Global tasks
+        let started = std::time::Instant::now();
         self.player_data_storage.tick(self);
+        self.metrics
+            .record_server_tick_phase("player_data", started.elapsed());
+        self.metrics
+            .record_server_tick_phase("tick_worlds_total", total_started.elapsed());
     }
 
     /// Vanilla `tickChildren` "timeSync": every 20 ticks, also while frozen.

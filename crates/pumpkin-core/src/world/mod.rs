@@ -161,7 +161,7 @@ use pumpkin_world::{
 };
 use pumpkin_world::{chunk::ChunkData, chunk_system::ChunkPos, world::BlockAccessor};
 use pumpkin_world::{
-    level::{ChunkSaveHook, Level},
+    level::{ChunkGenerationHook, ChunkSaveHook, Level},
     tick::{TickPriority, order},
 };
 pub use pumpkin_world::{world::BlockFlags, world_info::LevelData};
@@ -1378,6 +1378,10 @@ impl World {
     pub fn attach_level_hooks(self: &Arc<Self>) {
         let hook = Arc::downgrade(self) as Weak<dyn ChunkSaveHook>;
         self.level.chunk_save_hook.store(Arc::new(Some(hook)));
+        let generation_hook = Arc::downgrade(self) as Weak<dyn ChunkGenerationHook>;
+        self.level
+            .chunk_generation_hook
+            .store(Arc::new(Some(generation_hook)));
     }
 
     fn serialize_block_entity_nbt(&self, block_entity: &dyn BlockEntity) -> NbtCompound {
@@ -7439,6 +7443,16 @@ impl ChunkSaveHook for World {
     fn before_world_save(&self) {
         if let Err(error) = self.save_scoreboard() {
             warn!("Failed to save scoreboard: {error}");
+        }
+    }
+}
+
+impl ChunkGenerationHook for World {
+    fn on_chunk_generation(&self, stage: &'static str, duration: std::time::Duration) {
+        if let Some(server) = self.server.upgrade() {
+            server
+                .metrics
+                .record_chunk_generation(self.dimension.minecraft_name, stage, duration);
         }
     }
 }

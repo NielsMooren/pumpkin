@@ -129,6 +129,21 @@ impl ChunkLoading {
         Self::FULL_CHUNK_LEVEL - (simulation_distance as i8)
     }
 
+    #[must_use]
+    pub fn tracked_count(&self) -> usize {
+        self.pos_level.len()
+    }
+
+    #[must_use]
+    pub const fn high_priority_count(&self) -> usize {
+        self.high_priority.len()
+    }
+
+    #[must_use]
+    pub fn ticket_count(&self) -> usize {
+        self.ticket.len()
+    }
+
     pub fn new(sender: Arc<LevelChannel>) -> Self {
         Self {
             is_priority_dirty: true,

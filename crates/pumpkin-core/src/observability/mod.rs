@@ -94,6 +94,7 @@ fn setup_enabled(
     let resource = Resource::builder()
         .with_service_name("pumpkin")
         .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
+        .with_attribute(KeyValue::new("vcs.revision", crate::GIT_HASH_FULL))
         .with_attribute(KeyValue::new(
             "service.instance.id",
             format!("{instance_id:016x}"),
@@ -197,9 +198,27 @@ fn encode_metrics(registry: &Registry) -> Result<String, String> {
 }
 
 fn register_observable_gauges(server: &Arc<Server>, meter: &Meter) {
+    register_build_info_gauge(meter);
     register_player_gauges(server, meter);
     register_server_gauges(server, meter);
     register_world_gauges(server, meter);
+}
+
+fn register_build_info_gauge(meter: &Meter) {
+    let _ = meter
+        .i64_observable_gauge("pumpkin.build.info")
+        .with_description("Pumpkin build identity.")
+        .with_callback(|observer| {
+            observer.observe(
+                1,
+                &[
+                    KeyValue::new("version", env!("CARGO_PKG_VERSION")),
+                    KeyValue::new("git_hash", crate::GIT_HASH),
+                    KeyValue::new("git_hash_full", crate::GIT_HASH_FULL),
+                ],
+            );
+        })
+        .build();
 }
 
 fn register_player_gauges(server: &Arc<Server>, meter: &Meter) {
@@ -223,6 +242,26 @@ fn register_player_gauges(server: &Arc<Server>, meter: &Meter) {
             observer.observe(bedrock, &[KeyValue::new("edition", "bedrock")]);
         })
         .build();
+
+    register_i64_server_gauge(
+        server,
+        meter,
+        "pumpkin.network.pending_outgoing",
+        "By",
+        "Outgoing bytes waiting to be flushed across Java clients.",
+        |server| {
+            let mut total = 0usize;
+            server.for_each_player(|player| {
+                if let Some(java) = player.client.java() {
+                    total = total.saturating_add(
+                        java.pending_bytes
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                }
+            });
+            i64::try_from(total).unwrap_or(i64::MAX)
+        },
+    );
 
     register_i64_server_gauge(
         server,
@@ -344,6 +383,75 @@ fn register_world_gauges(server: &Arc<Server>, meter: &Meter) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .len() as i64
         },
+    );
+    register_chunk_gauges(server, meter);
+}
+
+fn register_chunk_gauges(server: &Arc<Server>, meter: &Meter) {
+    register_world_gauge(
+        server,
+        meter,
+        "pumpkin.world.chunks.pending",
+        "{chunk}",
+        "Chunk positions tracked but not yet loaded.",
+        |world| {
+            let tracked = world
+                .level
+                .chunk_loading
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tracked_count();
+            i64::try_from(tracked.saturating_sub(world.level.loaded_chunk_count()))
+                .unwrap_or(i64::MAX)
+        },
+    );
+    register_world_gauge(
+        server,
+        meter,
+        "pumpkin.world.chunks.high_priority",
+        "{chunk}",
+        "High priority chunk positions waiting for work.",
+        |world| {
+            let count = world
+                .level
+                .chunk_loading
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .high_priority_count();
+            i64::try_from(count).unwrap_or(i64::MAX)
+        },
+    );
+    register_world_gauge(
+        server,
+        meter,
+        "pumpkin.world.chunks.tickets",
+        "{ticket}",
+        "Chunk loading tickets currently held.",
+        |world| {
+            let count = world
+                .level
+                .chunk_loading
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ticket_count();
+            i64::try_from(count).unwrap_or(i64::MAX)
+        },
+    );
+    register_world_gauge(
+        server,
+        meter,
+        "pumpkin.world.chunks.generating",
+        "{task}",
+        "Chunk generation stages currently running.",
+        |world| i64::try_from(world.level.active_generation_count()).unwrap_or(i64::MAX),
+    );
+    register_world_gauge(
+        server,
+        meter,
+        "pumpkin.world.chunks.pending_requests",
+        "{request}",
+        "Pending chunk load requests.",
+        |world| i64::try_from(world.level.chunk_listener.pending_requests()).unwrap_or(i64::MAX),
     );
 }
 

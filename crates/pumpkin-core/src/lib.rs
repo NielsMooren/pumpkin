@@ -240,6 +240,7 @@ pub fn stop_or_exit_server() {
 /// Runs one Java connection from handshake to disconnect: login, configuration, play, and the
 /// player save when they leave.
 pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConnection) {
+    let connection_started = std::time::Instant::now();
     // Stop waiting on a pending login once this server stops
     let login_result = select! {
         result = pending.handle_login_sequence(&server) => result,
@@ -252,7 +253,8 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
         }
         PacketHandlerResult::ReadyToPlay(profile, config) => {
             let mut java_client =
-                JavaClient::from_pending(pending, profile.clone(), config.clone());
+                JavaClient::from_pending(pending, profile.clone(), config.clone())
+                    .with_metrics(server.metrics.clone());
             java_client.spawn_pending.store(true, Ordering::Release);
             java_client.start_outgoing_packet_task();
 
@@ -261,6 +263,9 @@ pub async fn serve_java_connection(server: Arc<Server>, mut pending: PendingConn
                 profile,
                 Some(config),
             ) {
+                server
+                    .metrics
+                    .record_login_duration("java", connection_started.elapsed());
                 if let ClientPlatform::Java(client) = player.client.as_ref() {
                     let spawn = world.spawn_java_player(&server.basic_config, &player, &server);
                     client.progress_with_spawn(&player, &server, spawn).await;

@@ -11,7 +11,7 @@ use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_data::chunk::ChunkStatus;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
@@ -32,6 +32,21 @@ pub enum RecvChunk {
         pos: ChunkPos,
         error: String,
     },
+}
+
+struct ActiveGenerationGuard<'a>(&'a AtomicU64);
+
+impl<'a> ActiveGenerationGuard<'a> {
+    fn new(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveGenerationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 
 /// Checks if a chunk needs relighting based on the current lighting configuration
@@ -346,6 +361,8 @@ pub fn run_generation(
         };
     };
     // Run generation with panic catching
+    let active = ActiveGenerationGuard::new(&level.active_generation_tasks);
+    let started = Instant::now();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let generator = level.world_gen.load();
         if cache.advance(stage, &generator, portal_ref, &level.lighting_config) {
@@ -354,6 +371,11 @@ pub fn run_generation(
             RecvChunk::NoiseFailed(cache, Arc::downgrade(&generator))
         }
     }));
+    let duration = started.elapsed();
+    drop(active);
+    if let Some(hook) = level.chunk_generation_hook() {
+        hook.on_chunk_generation(stage.as_str(), duration);
+    }
 
     match result {
         Ok(result) => result,

@@ -37,6 +37,7 @@ impl Profiler {
         .tags(vec![
             ("service_name", "pumpkin"),
             ("service_version", env!("CARGO_PKG_VERSION")),
+            ("service_git_ref", crate::GIT_HASH),
             ("service_instance_id", instance_id.as_str()),
         ])
         .build();
@@ -56,7 +57,8 @@ impl Profiler {
             }
         };
         info!(
-            "Pyroscope CPU profiling is sending to {endpoint} at {sample_rate} Hz (service=pumpkin, instance={instance_id})"
+            "Pyroscope CPU profiling is sending to {endpoint} at {sample_rate} Hz (service=pumpkin, git={}, instance={instance_id})",
+            crate::GIT_HASH
         );
         Some(Self {
             agent: Mutex::new(Some(running)),
