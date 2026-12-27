@@ -12,14 +12,17 @@ Cloud, etc.), with negligible impact on the tick.
 
 ## TL;DR recommendation
 
-- Use the metrics signal only for the first cut. Add `opentelemetry` 0.33.1,
-  `opentelemetry_sdk` 0.33.1 and `opentelemetry-otlp` 0.33.1 with
-  `default-features = false`, features `metrics`, `http-proto`,
-  `reqwest-blocking-client`. Push OTLP/HTTP protobuf to a local collector on
-  `http://127.0.0.1:4318/v1/metrics`.
-- Offer an optional Prometheus scrape mode (`opentelemetry-prometheus` 0.33.1
-  served by the axum dependency we already have) for setups without a
-  collector. It is pull-based and needs no extra process.
+Decision (2026-12-27): pull-based Prometheus scrape first, run on mini #2 in
+Docker (OrbStack) and scraped over tailscale. OTLP/HTTP push stays the planned
+secondary exporter for a collector, Grafana Cloud or traces later.
+
+- Use the metrics signal only for the first cut. Build the exporter around
+  `opentelemetry` 0.33.1, `opentelemetry_sdk` 0.33.1 and
+  `opentelemetry-prometheus` 0.33.1 (plus `prometheus` 0.14), served through
+  the axum dependency we already have. `exporter = "prometheus"` is the first
+  mode to implement; keep `exporter = "otlp-http"` (adding `opentelemetry-otlp`
+  0.33.1 with features `metrics`, `http-proto`, `reqwest-blocking-client`) as
+  the second reader on the same provider.
 - Keep `[observability]` disabled by default. Dependencies can be compiled in
   unconditionally: with no provider installed every instrument call is a no-op
   costing 2 to 3 ns, so there is no need to `#[cfg]` every call site.
@@ -86,7 +89,7 @@ multi-signal collector pipeline OTEL does.
 
 ## Transport and runtime behaviour
 
-### OTLP/HTTP protobuf with `reqwest-blocking-client` (recommended first)
+### OTLP/HTTP protobuf with `reqwest-blocking-client` (secondary, for collector/cloud later)
 
 ```toml
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
@@ -133,7 +136,7 @@ opentelemetry-otlp = { version = "0.33.1", default-features = false, features = 
   needed and you want tonic's TLS configuration. Otherwise HTTP/protobuf is
   smaller and simpler.
 
-### Prometheus scrape via `opentelemetry-prometheus`
+### Prometheus scrape via `opentelemetry-prometheus` (chosen for the homelab)
 
 - `opentelemetry-prometheus` 0.33.1 exports SDK metrics into a
   `prometheus::Registry` (pulls `prometheus` 0.14 + `once_cell`). Serve
@@ -283,13 +286,13 @@ manually in `FromToml` (`lib.rs:102`); follow that pattern. Sketch:
 ```toml
 [observability]
 enabled = false
-exporter = "otlp-http"          # "otlp-http" | "otlp-grpc" | "prometheus"
-endpoint = "http://127.0.0.1:4318/v1/metrics"
+exporter = "prometheus"         # "prometheus" | "otlp-http" | "otlp-grpc"
+prometheus_address = "100.68.183.75:25586"  # mini #1 tailscale; bind tailscale IP, not 0.0.0.0
+# endpoint = "http://127.0.0.1:4318/v1/metrics"  # used by otlp-http
 interval_secs = 15
 timeout_secs = 5
 service_name = "pumpkin"
 # headers = { authorization = "Bearer ..." }
-# prometheus_address = "127.0.0.1:25586"
 ```
 
 Validate bounds without panicking on user input (`interval_secs >= 1`,
@@ -517,6 +520,38 @@ translation turns `pumpkin.server.tick.duration` (ms) into
 `pumpkin_server_ticks_total`, and memory `By` into `_bytes`; check the exact
 names on your collector version once and write dashboards against those.
 
+## Homelab deployment (chosen setup)
+
+Running since 2026-12-27 on mini #2 (`Niels-Mac-mini-2.local`), in OrbStack
+Docker, deployed via CLI (`~/.orbstack/bin/docker`, PATH added by OrbStack's
+`.zprofile` hook):
+
+- Stack directory: `~/observability/` (`compose.yaml`, `prometheus.yml`,
+  `grafana/provisioning/datasources/prometheus.yml`, `.env` with the Grafana
+  admin password mode 600, `README.md`).
+- Prometheus `prom/prometheus:v3.17.0`, container `obs-prometheus`, retention
+  90 days, volume `observability_prometheus-data`, bound to
+  `100.115.91.6:9090` (mini #2 tailscale IP only).
+- Grafana `grafana/grafana:13.4.1`, container `obs-grafana`, volume
+  `observability_grafana-data`, bind `100.115.91.6:3000`, admin user `admin`,
+  password from `~/observability/.env`, Prometheus datasource provisioned at
+  `http://prometheus:9090`.
+- `prometheus.yml` jobs: `prometheus` (self-scrape) and `pumpkin` targeting
+  `100.68.183.75:25586` (mini #1 tailscale IP, `metrics_path: /metrics`).
+  Target is currently DOWN until Pumpkin's exporter exists; `up{job="pumpkin"}`
+  is the readiness check when the implementation lands.
+- Healthchecks on both containers (diagnostic only; `restart: unless-stopped`
+  is the recovery path). Restart policy verified with a non-zero-exit test
+  container (RestartCount incremented and it kept running); `docker kill`
+  counts as a manual stop and does not restart, which is Docker semantics, not
+  a misconfiguration.
+- OrbStack installed via `brew install --cask orbstack` (2.3.1), `orbctl start`
+  run, `orbctl config set app.start_at_login true`. Boot survival of the stack
+  itself was not tested with a reboot.
+- Reaching the stack: only on mini #2's tailscale address; verified HTTP 200
+  for Prometheus and Grafana from mini #1 over tailscale (100.68.183.75 →
+  100.115.91.6). Not exposed on LAN/localhost.
+
 Example PromQL for the initial set (adjust names to your collector's
 translation):
 
@@ -553,13 +588,16 @@ pumpkin_world_entities
 
 Keep PRs small and testable one at a time:
 
-1. **Exporter, config and host metrics.** `[observability]` config section;
-   `ObservabilityGuard` + `ServerMetrics` with provider ownership on `Server`;
-   process/host gauges (memory, CPU, threads, fds, uptime) and observable
-   count gauges for worlds/players/chunks/entities; no-op path when disabled.
-   Verification: boot with a local collector, confirm OTLP POSTs and scrape
-   output contain the metrics; boot with `enabled = false` and confirm no
-   thread/socket is created and the no-op path costs nothing measurable.
+1. **Prometheus exporter, config and host metrics.** `[observability]` config
+   section; `ObservabilityGuard` + `ServerMetrics` with provider ownership on
+   `Server`; `opentelemetry-prometheus` reader and an axum `/metrics` route on
+   `prometheus_address`; process/host gauges (memory, CPU, threads, fds,
+   uptime) and observable count gauges for worlds/players/chunks/entities;
+   no-op path when disabled. Verification: boot mini #1 with the config above,
+   `curl http://100.68.183.75:25586/metrics`, confirm
+   `up{job="pumpkin"} == 1` in Prometheus on mini #2; boot with
+   `enabled = false` and confirm no listener is created and the no-op path
+   costs nothing measurable.
 2. **Server and player metrics.** Tick counter, tick duration histogram,
    skipped/behind/over-budget counters from `ticker.rs`; world tick phase
    histograms; join/leave counters; online gauge per edition; ping histogram.
@@ -568,8 +606,10 @@ Keep PRs small and testable one at a time:
    counters/histograms.
 4. **Network and plugin metrics.** Packets/bytes/connections, rate-limit and
    keep-alive counters, plugin count (and optional per-plugin tick time).
-5. **Optional Prometheus scrape mode** (`opentelemetry-prometheus` + axum) if
-   operators ask for pull-only setups, then optional traces.
+5. **Later: OTLP/HTTP exporter mode** (`opentelemetry-otlp`, 9 extra crates)
+   as a second reader for a collector, Grafana Cloud or traces/logs. Optional
+   Grafana dashboard JSON provisioned in `~/observability/grafana/provisioning`
+   once the first metrics are live.
 
 Each step can be reviewed against the metric catalogue above. Per the repo's
 testing rules, metric plumbing does not need unit tests; verify by booting a
@@ -579,15 +619,18 @@ to the existing telemetry config tests.
 
 ## Open questions for implementation
 
-- Which backend does the operator actually run (OTel Collector, Grafana Alloy,
-  Prometheus scrape, cloud)? It decides whether OTLP/HTTP, OTLP/gRPC or the
-  Prometheus endpoint should be the default and whether TLS headers are needed.
-- Is a Prometheus scrape endpoint wanted at all, or is OTLP push enough? It is
-  a small addition but a second network listener to secure.
-- Dependencies always compiled (recommended; ~9 crates for HTTP) or behind a
-  cargo feature like `console-subscriber`? Always-on with a runtime toggle
-  avoids `cfg` noise at every call site; a feature keeps builds without
-  observability untouched.
+Resolved:
+- Backend: pull-based Prometheus scrape, run in Docker (OrbStack) on mini #2
+  and scraped over tailscale. Stack is live in `~/observability/`; OTLP/HTTP
+  is the later secondary mode.
+- Prometheus scrape endpoint: yes, it is the primary exporter.
+
+Still open:
+- Dependencies always compiled or behind a cargo feature like
+  `console-subscriber`? Always-on with a runtime toggle avoids `cfg` noise at
+  every call site; the Prometheus stack adds only `prometheus` 0.14 + `once_cell`
+  on top of the SDK crates. A feature keeps builds without observability
+  untouched.
 - Embedding/GamesTest: own the provider on `Server` (recommended) or use the
   process-global meter provider? Owned avoids the "global meters created before
   `set_meter_provider` stay no-op" trap and allows two servers in one process.
@@ -615,11 +658,18 @@ Verified on 2026-12-27, Apple M4, mini #2, Rust stable 1.97:
   `Cargo.lock` with no duplicate major versions; the temporary edits were
   reverted and are not part of this branch.
 - Hot-path nanosecond numbers and toy binary sizes from the table above.
+- Homelab stack on mini #2: OrbStack 2.3.1 installed with Homebrew, started
+  headless with `orbctl start`; Prometheus 3.17.0 and Grafana 13.4.1 healthy in
+  Docker on tailscale-only binds; Grafana datasource proxy query to Prometheus
+  returned `prometheus` job up=1 and `pumpkin` job up=0 (expected, endpoint not
+  built yet); both HTTP endpoints returned 200 from mini #1 over tailscale;
+  restart policy verified with a test container that exits non-zero.
 - Line references were taken from `upstream/master` at `ecc07101c`. The local
   `master` in this checkout was older; rebase before implementing.
 
-Not verified: a live OTel Collector or Grafana stack with these payloads, the
-collector config above, PromQL against a real Prometheus, HTTPS/TLS exporter
-features (`reqwest-rustls`, `tls-aws-lc`), OTel logs/traces bridges, sysinfo
-process metric behaviour on Linux (probes ran on macOS), and the actual binary
-size or compile-time delta in Pumpkin.
+Not verified: OTLP/HTTP against a real collector or Grafana Cloud, the
+collector config above, PromQL/dashboards against real Pumpkin series (endpoint
+not implemented yet), HTTPS/TLS exporter features (`reqwest-rustls`,
+`tls-aws-lc`), OTel logs/traces bridges, sysinfo process metric behaviour on
+Linux (probes ran on macOS), boot survival of OrbStack/containers after a
+reboot, and the actual binary size or compile-time delta in Pumpkin.
