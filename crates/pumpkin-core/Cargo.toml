@@ -96,6 +96,12 @@ tokio-util = { workspace = true, features = ["rt"] }
 # System details & Rustc version
 sysinfo.workspace = true
 
+# Metrics
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-prometheus.workspace = true
+prometheus.workspace = true
+
 flate2.workspace = true
 
 axum = { workspace = true, features = ["ws"] }

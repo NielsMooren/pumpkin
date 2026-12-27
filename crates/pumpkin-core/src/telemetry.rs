@@ -820,14 +820,12 @@ fn build_heartbeat_payload_inner(
 
     let java_net = &server.advanced_config.networking.java;
     let bedrock_net = &server.advanced_config.networking.bedrock;
-    let (max_players, online_mode) = match (java_net.enabled, bedrock_net.enabled) {
-        (true, true) => (
-            java_net.max_players.max(bedrock_net.max_players),
-            java_net.online_mode && bedrock_net.online_mode,
-        ),
-        (_, false) => (java_net.max_players, java_net.online_mode),
-        (false, true) => (bedrock_net.max_players, bedrock_net.online_mode),
+    let online_mode = match (java_net.enabled, bedrock_net.enabled) {
+        (true, true) => java_net.online_mode && bedrock_net.online_mode,
+        (_, false) => java_net.online_mode,
+        (false, true) => bedrock_net.online_mode,
     };
+    let max_players = server.max_players_across_editions();
 
     let players = collect_players_telemetry(server, player_salt, completed_sessions);
 

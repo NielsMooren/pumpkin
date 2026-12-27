@@ -24,6 +24,9 @@ pub mod logging;
 pub mod networking;
 /// Plugin management configuration options.
 pub mod plugins;
+
+/// Prometheus observability configuration options.
+pub mod observability;
 /// Recipe system configuration options.
 pub mod recipe;
 
@@ -40,6 +43,7 @@ pub use networking::java::JavaConfig;
 pub use networking::lan_broadcast::LANBroadcastConfig;
 pub use networking::management::ManagementServerConfig;
 pub use networking::packet_limiter::PacketLimiterConfig;
+pub use observability::ObservabilityConfig;
 pub use plugins::{PluginOverride, PluginsConfig};
 pub use pvp::PVPConfig;
 pub use server_links::ServerLinksConfig;
@@ -219,6 +223,9 @@ pub struct AdvancedConfiguration {
     /// Update checker configuration.
     #[toml(default = Self::default().update_checker)]
     pub update_checker: UpdateCheckerConfig,
+    /// Prometheus metrics endpoint configuration.
+    #[toml(default = Self::default().observability)]
+    pub observability: ObservabilityConfig,
 }
 
 /// Basic configuration for core server settings.

@@ -61,6 +61,7 @@ pub mod error;
 pub mod item;
 pub mod logging;
 pub mod net;
+pub mod observability;
 pub mod plugin;
 pub mod server;
 pub mod telemetry;
@@ -369,6 +370,15 @@ impl PumpkinServer {
             server.spawn_task(async move {
                 ManagementServer::run(&management, management_server).await;
             });
+        }
+
+        if let Some(observability) = &server.observability {
+            let address = observability.address;
+            let registry = observability.registry.clone();
+            let stop_token = server.stop_token.clone();
+            server.spawn_task(observability::run_prometheus_server(
+                address, registry, stop_token,
+            ));
         }
 
         if let Some(listener) = &tcp_listener {

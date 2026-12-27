@@ -58,7 +58,7 @@ impl JavaClient {
         }
     }
 
-    pub fn handle_keep_alive(&self, player: &Player, keep_alive: &SKeepAlive) {
+    pub fn handle_keep_alive(&self, server: &Server, player: &Player, keep_alive: &SKeepAlive) {
         let mut pending = self
             .pending_keep_alives
             .lock()
@@ -74,6 +74,7 @@ impl JavaClient {
                 (player.ping.load(Ordering::Relaxed) * 3 + ping) / 4,
                 Ordering::Relaxed,
             );
+            server.metrics.record_player_ping("java", ping);
             self.wait_for_keep_alive.store(false, Ordering::Relaxed);
         } else if keep_alive.keep_alive_id == self.keep_alive_id.load() {
             let ping = self.last_keep_alive_time.load().elapsed().as_millis() as u32;
@@ -81,6 +82,7 @@ impl JavaClient {
                 (player.ping.load(Ordering::Relaxed) * 3 + ping) / 4,
                 Ordering::Relaxed,
             );
+            server.metrics.record_player_ping("java", ping);
             self.wait_for_keep_alive.store(false, Ordering::Relaxed);
         } else {
             debug!(

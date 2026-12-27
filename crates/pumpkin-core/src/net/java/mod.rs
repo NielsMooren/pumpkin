@@ -1361,6 +1361,7 @@ impl JavaClient {
             }
             id if id == pumpkin_protocol::java::server::play::SKeepAlive::to_id(version) => {
                 self.handle_keep_alive(
+                    server,
                     player,
                     &pumpkin_protocol::java::server::play::SKeepAlive::read(
                         &mut payload,

@@ -81,10 +81,16 @@ impl Ticker {
 
             // Vanilla `MinecraftServer.runServer`: skip ticks when more than
             // `OVERLOADED_THRESHOLD + 20 * nanosecondsPerTick` behind (~2s at 20 TPS).
+            if !sprinting {
+                server
+                    .metrics
+                    .record_tick_lag(tick_start_nanos - schedule.next_tick_nanos);
+            }
             let (updated, skipped) =
                 apply_overload_skip(schedule, tick_start_nanos, this_tick_nanos);
             schedule = updated;
             if let Some((behind_ms, ticks)) = skipped {
+                server.metrics.record_tick_skip(ticks, behind_ms);
                 warn!(
                     "Can't keep up! Is the server overloaded? Running {behind_ms}ms or {ticks} ticks behind"
                 );

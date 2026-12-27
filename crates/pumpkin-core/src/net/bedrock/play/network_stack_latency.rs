@@ -43,7 +43,12 @@ impl BedrockClient {
         });
     }
 
-    pub fn handle_network_stack_latency(&self, player: &Player, packet: NetworkStackLatency) {
+    pub fn handle_network_stack_latency(
+        &self,
+        server: &Server,
+        player: &Player,
+        packet: NetworkStackLatency,
+    ) {
         let send_time = {
             let mut pending = self
                 .pending_latencies
@@ -63,6 +68,7 @@ impl BedrockClient {
             player
                 .ping
                 .store(((previous * 3 + sample) / 4).max(1), Ordering::Relaxed);
+            server.metrics.record_player_ping("bedrock", sample);
             return;
         }
         if !packet.from_server {

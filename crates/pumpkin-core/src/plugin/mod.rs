@@ -2016,6 +2016,19 @@ impl PluginManager {
             .collect()
     }
 
+    /// Number of currently active plugins.
+    #[must_use]
+    pub fn active_plugin_count(&self) -> usize {
+        let plugins = self
+            .plugins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plugins
+            .iter()
+            .filter(|p| p.is_active && p.instance.is_some())
+            .count()
+    }
+
     /// Whether a loaded plugin came from this file.
     fn is_path_resident(&self, path: &Path) -> bool {
         let plugins = self

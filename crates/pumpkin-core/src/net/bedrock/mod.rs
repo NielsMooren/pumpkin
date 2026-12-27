@@ -1909,7 +1909,11 @@ impl BedrockClient {
                 self.handle_request_ability(player, &SRequestAbility::read(reader)?);
             }
             NetworkStackLatency::PACKET_ID => {
-                self.handle_network_stack_latency(player, NetworkStackLatency::read(reader)?);
+                self.handle_network_stack_latency(
+                    server,
+                    player,
+                    NetworkStackLatency::read(reader)?,
+                );
             }
             SMobEquipment::PACKET_ID => {
                 let packet = SMobEquipment::read(reader)?;

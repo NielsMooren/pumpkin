@@ -192,6 +192,10 @@ pub struct Server {
     pub(crate) debug_profiler: debug_profiler::DebugProfiler,
     /// The metrics recording session driven by `/perf`
     pub perf_profiler: perf_profiler::PerfProfiler,
+    /// Observability instruments (no-op unless the Prometheus endpoint is enabled).
+    pub metrics: Arc<crate::observability::ServerMetrics>,
+    /// Running Prometheus exporter when observability is enabled.
+    pub(crate) observability: Option<crate::observability::Observability>,
     /// Random unique Server ID used by Bedrock Edition
     pub server_guid: u64,
     /// Player idle timeout in minutes (0 = disabled)
@@ -407,6 +411,10 @@ impl Server {
             Scoreboard::load_or_set_aside(&world_path).track_displayed_objectives();
         let tracked_criteria = scoreboard.track_criteria();
 
+        let server_guid: u64 = rand::random();
+        let observability_setup =
+            crate::observability::setup(&advanced_config.observability, server_guid);
+
         let server = Self {
             basic_config,
             advanced_config,
@@ -455,6 +463,8 @@ impl Server {
             tick_count: AtomicI32::new(0),
             debug_profiler: debug_profiler::DebugProfiler::new(),
             perf_profiler: perf_profiler::PerfProfiler::default(),
+            metrics: observability_setup.metrics,
+            observability: observability_setup.observability,
             tasks: TaskTracker::new(),
             stop_token: crate::STOP_INTERRUPT.child_token(),
             admission_closed: std::sync::RwLock::new(false),
@@ -462,7 +472,7 @@ impl Server {
             simulation_pool,
             compute_pool,
             scheduled_functions: Arc::new(crate::server::scheduler::ScheduledFunctionQueue::new()),
-            server_guid: rand::random(),
+            server_guid,
             player_idle_timeout: AtomicI32::new(0),
             mojang_public_keys: ArcSwap::from_pointee(Vec::new()),
             world_info_writer: Arc::new(AnvilLevelInfo),
@@ -471,6 +481,9 @@ impl Server {
             available_update: std::sync::OnceLock::new(),
         };
         let server = Arc::new(server);
+        if let Some(observability) = &server.observability {
+            observability.register_server_gauges(&server);
+        }
 
         // Fetch / generate keys in background tasks to avoid blocking startup
         // Unit tests that need a key store initialize it through the login path.
@@ -1325,6 +1338,9 @@ impl Server {
                     {
                         self.telemetry_sessions.record_join(player.gameprofile.id);
                     }
+                    if let Some(edition) = crate::observability::player_edition(&player.client) {
+                        self.metrics.record_player_join(edition);
+                    }
 
                     (player, world)
                 })
@@ -1469,6 +1485,9 @@ impl Server {
         if self.telemetry_config.enabled {
             self.telemetry_sessions.record_leave(player);
         }
+        if let Some(edition) = crate::observability::player_edition(&player.client) {
+            self.metrics.record_player_leave(edition);
+        }
         let player_dto = crate::net::management::dto::PlayerDto::new(
             Some(player.gameprofile.id),
             Some(player.gameprofile.name.clone()),
@@ -1591,6 +1610,10 @@ impl Server {
             error!("Failed to save level.dat: {err}");
         }
         info!("Completed worlds");
+
+        if let Some(observability) = &self.observability {
+            observability.shutdown();
+        }
     }
 
     /// Broadcasts a packet to all players in all worlds.
@@ -1926,6 +1949,18 @@ impl Server {
         self.advanced_config.networking.java.max_players
     }
 
+    /// Returns the highest player limit across all enabled editions.
+    #[must_use]
+    pub fn max_players_across_editions(&self) -> u32 {
+        let java_net = &self.advanced_config.networking.java;
+        let bedrock_net = &self.advanced_config.networking.bedrock;
+        match (java_net.enabled, bedrock_net.enabled) {
+            (true, true) => java_net.max_players.max(bedrock_net.max_players),
+            (_, false) => java_net.max_players,
+            (false, true) => bedrock_net.max_players,
+        }
+    }
+
     /// Starts the background telemetry task if enabled in configuration.
     pub fn start_telemetry(self: &Arc<Self>) {
         crate::telemetry::start_telemetry(self.clone());
@@ -2124,6 +2159,8 @@ impl Server {
             .fetch_add(tick_duration_nanos - old_time, Ordering::Relaxed);
 
         let target_tick_nanos = self.tick_rate_manager.nanoseconds_per_tick();
+        self.metrics
+            .record_tick(tick_duration_nanos, target_tick_nanos);
         let idle_nanos = target_tick_nanos.saturating_sub(tick_duration_nanos);
 
         let sample_slice = [

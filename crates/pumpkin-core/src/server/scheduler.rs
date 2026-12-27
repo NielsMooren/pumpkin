@@ -88,6 +88,15 @@ impl ScheduledFunctionQueue {
         count
     }
 
+    /// Number of scheduled function events waiting to run.
+    #[must_use]
+    pub fn queued_count(&self) -> usize {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     #[must_use]
     pub fn get_event_ids(&self) -> Vec<String> {
         let queue = self
