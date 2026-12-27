@@ -101,6 +101,7 @@ opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-prometheus.workspace = true
 prometheus.workspace = true
+pyroscope.workspace = true
 
 flate2.workspace = true
 

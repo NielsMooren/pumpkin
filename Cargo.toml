@@ -331,6 +331,10 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["met
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"] }
 opentelemetry-prometheus = { version = "0.33.1", default-features = false }
 prometheus = { version = "0.14", default-features = false }
+pyroscope = { version = "2.2.0", default-features = false, features = [
+    "backend-pprof-rs",
+    "rustls-tls",
+] }
 xxhash-rust = { version = "0.8", default-features = false, features = [
     "xxh64",
 ] }

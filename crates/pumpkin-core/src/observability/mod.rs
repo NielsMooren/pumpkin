@@ -23,15 +23,17 @@ use crate::world::World;
 
 mod host;
 mod metrics;
+mod profiling;
 
 pub use metrics::ServerMetrics;
 
-/// Running Prometheus metrics state owned by the server.
+/// Running observability state owned by the server.
 pub struct Observability {
     pub(crate) address: SocketAddr,
     pub(crate) registry: Registry,
     provider: SdkMeterProvider,
     meter: Meter,
+    profiler: Option<profiling::Profiler>,
 }
 
 impl Observability {
@@ -40,6 +42,9 @@ impl Observability {
     }
 
     pub fn shutdown(&self) {
+        if let Some(profiler) = &self.profiler {
+            profiler.shutdown();
+        }
         if let Err(err) = self.provider.shutdown() {
             debug!("Failed to shut down metrics provider: {err}");
         }
@@ -101,12 +106,18 @@ fn setup_enabled(
     let meter = provider.meter("pumpkin");
     let metrics = ServerMetrics::new(&meter);
     host::register_host_gauges(&meter);
+    let profiler = if config.pyroscope.enabled {
+        profiling::Profiler::start(&config.pyroscope, instance_id)
+    } else {
+        None
+    };
     Ok((
         Observability {
             address: config.address,
             registry,
             provider,
             meter,
+            profiler,
         },
         metrics,
     ))
