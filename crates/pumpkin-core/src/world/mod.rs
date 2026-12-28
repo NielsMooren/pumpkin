@@ -4776,6 +4776,13 @@ impl World {
             vehicle
                 .get_entity()
                 .remove_passenger_on_disconnect(base_entity.entity_id);
+            if reason.should_destroy() {
+                self.game_event(
+                    Some(entity),
+                    pumpkin_data::game_event::GameEvent::EntityDismount,
+                    vehicle.get_entity().pos.load(),
+                );
+            }
         }
         let passengers = base_entity
             .passengers
@@ -4873,6 +4880,9 @@ impl World {
             new_entities
         });
 
+        // Let tests interleave a watcher even when chunk IO completes in the first poll.
+        #[cfg(test)]
+        tokio::task::yield_now().await;
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;
         drop(save_guard);
