@@ -154,25 +154,12 @@ pub async fn io_read_work(
         let Some(batch) = batch else {
             break;
         };
-        for pos in &batch {
-            // Lock handling
-            loop {
-                let notified = lock.1.notified();
-                if !lock
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains_key(pos)
-                {
-                    break;
-                }
-                notified.await;
-            }
-        }
+        wait_for_write_locks(&lock, &batch).await;
 
         let (t_send, mut t_recv) = tokio::sync::mpsc::channel(1000);
 
         let batch_len = batch.len();
+        let load_started = Instant::now();
         let level_clone = level.clone();
 
         let fetch_task = tokio::spawn(async move {
@@ -189,6 +176,9 @@ pub async fn io_read_work(
 
             match data {
                 Loaded(chunk) => {
+                    if let Some(hook) = level.chunk_generation_hook() {
+                        hook.on_chunk_load(load_started.elapsed());
+                    }
                     let pos = ChunkPos::new(chunk.x, chunk.z);
                     let level = level.clone();
                     let result = run_cpu(move || process_loaded_chunk(chunk, &level)).await;
@@ -230,6 +220,9 @@ pub async fn io_read_work(
                     }
                 }
                 LoadedData::Missing(pos) | LoadedData::Error((pos, _)) => {
+                    if let Some(hook) = level.chunk_generation_hook() {
+                        hook.on_chunk_load_missing();
+                    }
                     if send
                         .send((
                             pos,
@@ -249,6 +242,24 @@ pub async fn io_read_work(
         let _ = fetch_task.await;
     }
     debug!("io read thread stop");
+}
+
+async fn wait_for_write_locks(lock: &IOLock, batch: &[ChunkPos]) {
+    for pos in batch {
+        // Lock handling
+        loop {
+            let notified = lock.1.notified();
+            if !lock
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(pos)
+            {
+                break;
+            }
+            notified.await;
+        }
+    }
 }
 
 pub(super) fn release_chunk_writes(lock: &IOLock, positions: impl IntoIterator<Item = ChunkPos>) {
@@ -324,11 +335,16 @@ pub async fn io_write_work(
         .await;
         let upgrade_failed = match upgrade_result {
             Ok(vec) => {
-                if let Err(e) = level
+                let chunks = vec.len();
+                let save_started = Instant::now();
+                let result = level
                     .chunk_saver
                     .save_chunks(&level.level_folder, vec)
-                    .await
-                {
+                    .await;
+                if let Some(hook) = level.chunk_generation_hook() {
+                    hook.on_chunk_save(save_started.elapsed(), chunks);
+                }
+                if let Err(e) = result {
                     error!("Failed to save chunks: {:?}", e);
                 }
                 false

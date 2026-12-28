@@ -61,9 +61,13 @@ pub trait ChunkSaveHook: Send + Sync {
     fn before_world_save(&self) {}
 }
 
-/// Observes chunk generation stages from worker threads.
+/// Observes chunk IO and generation work from worker threads.
 pub trait ChunkGenerationHook: Send + Sync {
     fn on_chunk_generation(&self, stage: &'static str, duration: Duration);
+    fn on_chunk_load(&self, duration: Duration);
+    fn on_chunk_load_missing(&self);
+    fn on_chunk_save(&self, duration: Duration, chunks: usize);
+    fn on_chunk_save_request(&self, duration: Duration);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -659,6 +663,15 @@ impl Level {
 
     pub fn loaded_chunk_count(&self) -> usize {
         self.loaded_chunks.len()
+    }
+
+    #[must_use]
+    pub fn pending_chunk_writes(&self) -> usize {
+        self.io_lock
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub fn list_cached(&self) {

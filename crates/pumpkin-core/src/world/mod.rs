@@ -7455,6 +7455,38 @@ impl ChunkGenerationHook for World {
                 .record_chunk_generation(self.dimension.minecraft_name, stage, duration);
         }
     }
+
+    fn on_chunk_load(&self, duration: std::time::Duration) {
+        if let Some(server) = self.server.upgrade() {
+            server
+                .metrics
+                .record_chunk_load(self.dimension.minecraft_name, duration);
+        }
+    }
+
+    fn on_chunk_load_missing(&self) {
+        if let Some(server) = self.server.upgrade() {
+            server
+                .metrics
+                .record_chunk_load_missing(self.dimension.minecraft_name);
+        }
+    }
+
+    fn on_chunk_save(&self, duration: std::time::Duration, chunks: usize) {
+        if let Some(server) = self.server.upgrade() {
+            server
+                .metrics
+                .record_chunk_save(self.dimension.minecraft_name, duration, chunks);
+        }
+    }
+
+    fn on_chunk_save_request(&self, duration: std::time::Duration) {
+        if let Some(server) = self.server.upgrade() {
+            server
+                .metrics
+                .record_chunk_save_request(self.dimension.minecraft_name, duration);
+        }
+    }
 }
 
 impl World {

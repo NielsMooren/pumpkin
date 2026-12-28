@@ -7,9 +7,6 @@ use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider};
 const TICK_DURATION_BUCKETS: &[f64] = &[
     0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
 ];
-const TICK_LAG_BUCKETS: &[f64] = &[
-    0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
-];
 const TICK_BEHIND_BUCKETS: &[f64] = &[
     100.0, 250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0, 10_000.0, 30_000.0,
 ];
@@ -23,6 +20,12 @@ const CHUNK_GENERATION_BUCKETS: &[f64] = &[
     0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
     10_000.0,
 ];
+const CHUNK_SEND_BUCKETS: &[f64] = &[
+    1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10_000.0,
+];
+const EVENT_DURATION_BUCKETS: &[f64] = &[
+    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
+];
 
 struct TickMetrics {
     ticks: Counter<u64>,
@@ -30,7 +33,6 @@ struct TickMetrics {
     tick_over_budget: Counter<u64>,
     ticks_skipped: Counter<u64>,
     tick_behind: Histogram<f64>,
-    tick_lag: Histogram<f64>,
     server_tick_phase: Histogram<f64>,
 }
 
@@ -66,12 +68,6 @@ impl TickMetrics {
                 )
                 .with_boundaries(TICK_BEHIND_BUCKETS.to_vec())
                 .build(),
-            tick_lag: meter
-                .f64_histogram("pumpkin.server.tick.lag")
-                .with_unit("ms")
-                .with_description("Delay between the scheduled tick deadline and tick start.")
-                .with_boundaries(TICK_LAG_BUCKETS.to_vec())
-                .build(),
             server_tick_phase: meter
                 .f64_histogram("pumpkin.server.tick.phase.duration")
                 .with_unit("ms")
@@ -86,6 +82,11 @@ struct WorldMetrics {
     world_tick_duration: Histogram<f64>,
     world_tick_phase: Histogram<f64>,
     chunk_generation: Histogram<f64>,
+    chunk_load: Histogram<f64>,
+    chunk_load_missing: Counter<u64>,
+    chunk_save: Histogram<f64>,
+    chunk_save_request: Histogram<f64>,
+    chunks_saved: Counter<u64>,
 }
 
 impl WorldMetrics {
@@ -109,6 +110,53 @@ impl WorldMetrics {
                 .with_description("Duration of each chunk generation stage.")
                 .with_boundaries(CHUNK_GENERATION_BUCKETS.to_vec())
                 .build(),
+            chunk_load: meter
+                .f64_histogram("pumpkin.world.chunk.load.duration")
+                .with_unit("ms")
+                .with_description(
+                    "Time from starting a chunk disk read batch until the chunk was available.",
+                )
+                .with_boundaries(CHUNK_GENERATION_BUCKETS.to_vec())
+                .build(),
+            chunk_load_missing: meter
+                .u64_counter("pumpkin.world.chunk.load.missing")
+                .with_unit("{chunk}")
+                .with_description("Chunks not found on disk and queued for generation.")
+                .build(),
+            chunk_save: meter
+                .f64_histogram("pumpkin.world.chunk.save.duration")
+                .with_unit("ms")
+                .with_description("Duration of writing a batch of chunks to disk.")
+                .with_boundaries(CHUNK_GENERATION_BUCKETS.to_vec())
+                .build(),
+            chunk_save_request: meter
+                .f64_histogram("pumpkin.world.save.request.duration")
+                .with_unit("ms")
+                .with_description("Time spent collecting dirty chunks and queueing a world save.")
+                .with_boundaries(CHUNK_GENERATION_BUCKETS.to_vec())
+                .build(),
+            chunks_saved: meter
+                .u64_counter("pumpkin.world.chunks.saved")
+                .with_unit("{chunk}")
+                .with_description("Chunks written to disk.")
+                .build(),
+        }
+    }
+}
+
+struct PluginMetrics {
+    event_duration: Histogram<f64>,
+}
+
+impl PluginMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            event_duration: meter
+                .f64_histogram("pumpkin.plugins.event.duration")
+                .with_unit("ms")
+                .with_description("Time spent dispatching plugin event handlers.")
+                .with_boundaries(EVENT_DURATION_BUCKETS.to_vec())
+                .build(),
         }
     }
 }
@@ -119,6 +167,7 @@ struct PlayerMetrics {
     player_ping: Histogram<f64>,
     player_login_duration: Histogram<f64>,
     player_spawn_duration: Histogram<f64>,
+    chunk_send_duration: Histogram<f64>,
 }
 
 impl PlayerMetrics {
@@ -153,6 +202,14 @@ impl PlayerMetrics {
                     "Time from starting player spawn until the spawn future completes.",
                 )
                 .with_boundaries(CONNECTION_DURATION_BUCKETS.to_vec())
+                .build(),
+            chunk_send_duration: meter
+                .f64_histogram("pumpkin.players.chunk_send.duration")
+                .with_unit("ms")
+                .with_description(
+                    "Time from a chunk becoming ready to being queued for the client.",
+                )
+                .with_boundaries(CHUNK_SEND_BUCKETS.to_vec())
                 .build(),
         }
     }
@@ -210,6 +267,7 @@ pub struct ServerMetrics {
     world: WorldMetrics,
     players: PlayerMetrics,
     network: NetworkMetrics,
+    plugins: PluginMetrics,
 }
 
 impl ServerMetrics {
@@ -221,6 +279,7 @@ impl ServerMetrics {
             world: WorldMetrics::new(meter),
             players: PlayerMetrics::new(meter),
             network: NetworkMetrics::new(meter),
+            plugins: PluginMetrics::new(meter),
         }
     }
 
@@ -246,12 +305,6 @@ impl ServerMetrics {
         }
         if behind_ms > 0 {
             self.tick.tick_behind.record(behind_ms as f64, &[]);
-        }
-    }
-
-    pub fn record_tick_lag(&self, lag_nanos: i64) {
-        if lag_nanos > 0 {
-            self.tick.tick_lag.record(nanos_to_millis(lag_nanos), &[]);
         }
     }
 
@@ -291,6 +344,50 @@ impl ServerMetrics {
         self.world.chunk_generation.record(
             duration_to_millis(duration),
             &[KeyValue::new("world", world), KeyValue::new("stage", stage)],
+        );
+    }
+
+    pub fn record_chunk_load(&self, world: &'static str, duration: Duration) {
+        self.world.chunk_load.record(
+            duration_to_millis(duration),
+            &[KeyValue::new("world", world)],
+        );
+    }
+
+    pub fn record_chunk_load_missing(&self, world: &'static str) {
+        self.world
+            .chunk_load_missing
+            .add(1, &[KeyValue::new("world", world)]);
+    }
+
+    pub fn record_chunk_save(&self, world: &'static str, duration: Duration, chunks: usize) {
+        let attrs = [KeyValue::new("world", world)];
+        self.world
+            .chunk_save
+            .record(duration_to_millis(duration), &attrs);
+        if chunks > 0 {
+            self.world.chunks_saved.add(chunks as u64, &attrs);
+        }
+    }
+
+    pub fn record_chunk_save_request(&self, world: &'static str, duration: Duration) {
+        self.world.chunk_save_request.record(
+            duration_to_millis(duration),
+            &[KeyValue::new("world", world)],
+        );
+    }
+
+    pub fn record_plugin_event(&self, event: &'static str, duration: Duration) {
+        self.plugins.event_duration.record(
+            duration_to_millis(duration),
+            &[KeyValue::new("event", event)],
+        );
+    }
+
+    pub fn record_chunk_send_duration(&self, edition: &'static str, duration: Duration) {
+        self.players.chunk_send_duration.record(
+            duration_to_millis(duration),
+            &[KeyValue::new("edition", edition)],
         );
     }
 

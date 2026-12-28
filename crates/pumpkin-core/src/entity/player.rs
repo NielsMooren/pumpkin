@@ -3865,6 +3865,11 @@ impl Player {
                             sender.commit_batch(&batch, &encoded, &self.client, current_epoch)
                         },
                     );
+                    if let Some(server) = world.server.upgrade() {
+                        for latency in &commit.send_latencies {
+                            server.metrics.record_chunk_send_duration("java", *latency);
+                        }
+                    }
                     self.pair_entities_in_chunks(&world, &commit.sent);
                     if !commit.awaiting.is_empty() || commit.batch_end.is_some() {
                         // A `PacketSentEvent` handler can still cancel these on the writer.
@@ -3916,6 +3921,15 @@ impl Player {
                         |_| Vec::new(),
                         |mut sender| sender.commit_bedrock_batch(&batch, current_epoch),
                     );
+                    if let Some(server) = world.server.upgrade() {
+                        for chunk in &chunks {
+                            if let Some(latency) = chunk.send_latency {
+                                server
+                                    .metrics
+                                    .record_chunk_send_duration("bedrock", latency);
+                            }
+                        }
+                    }
                     if !chunks.is_empty() {
                         let bedrock = bedrock.clone();
                         let world = world.clone();

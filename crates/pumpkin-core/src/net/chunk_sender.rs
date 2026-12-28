@@ -5,6 +5,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::num::NonZero;
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 use crate::net::java::chunk_data::CChunkData;
@@ -38,6 +39,7 @@ pub struct DispatchedChunk {
     pub position: Vector2<i32>,
     pub chunk: SyncChunk,
     pub delivery_token: u64,
+    pub send_latency: Option<Duration>,
 }
 
 /// What [`ChunkSender::commit_batch`] queued for a Java client.
@@ -50,6 +52,8 @@ pub struct JavaCommit {
     pub awaiting: Vec<JavaDelivery>,
     /// The batch's `CChunkBatchEnd`, when the writer can still drop it.
     pub batch_end: Option<JavaBatchEnd>,
+    /// Time from each chunk becoming ready to being queued for the client.
+    pub send_latencies: Vec<Duration>,
 }
 
 /// A Java batch end awaiting the writer's delivery result.
@@ -153,6 +157,7 @@ struct AwaitingDelivery {
 #[derive(Debug)]
 pub struct ChunkSender {
     pub pending_chunks: FxHashSet<Vector2<i32>>,
+    pending_since: FxHashMap<Vector2<i32>, Instant>,
     sent_chunks: FxHashSet<Vector2<i32>>,
     /// Committed Bedrock chunks whose packets are still being encoded.
     awaiting_delivery: FxHashMap<Vector2<i32>, AwaitingDelivery>,
@@ -180,6 +185,7 @@ impl ChunkSender {
     pub fn new() -> Self {
         Self {
             pending_chunks: FxHashSet::default(),
+            pending_since: FxHashMap::default(),
             sent_chunks: FxHashSet::default(),
             awaiting_delivery: FxHashMap::default(),
             encode_failures: FxHashMap::default(),
@@ -197,6 +203,7 @@ impl ChunkSender {
 
     pub fn reset(&mut self) {
         self.pending_chunks.clear();
+        self.pending_since.clear();
         self.sent_chunks.clear();
         self.awaiting_delivery.clear();
         self.encode_failures.clear();
@@ -327,6 +334,12 @@ impl ChunkSender {
         ready
     }
 
+    fn take_send_latency(&mut self, pos: Vector2<i32>) -> Option<Duration> {
+        self.pending_since
+            .remove(&pos)
+            .map(|started| started.elapsed())
+    }
+
     /// Counts a failed encode. `false` once the chunk is given up on.
     fn record_encode_failure(&mut self, pos: Vector2<i32>) -> bool {
         let attempts = self.encode_failures.entry(pos).or_default();
@@ -335,6 +348,7 @@ impl ChunkSender {
             return true;
         }
         self.encode_failures.remove(&pos);
+        self.pending_since.remove(&pos);
         warn!("Giving up on chunk {pos:?} after {MAX_ENCODE_ATTEMPTS} encode attempts");
         false
     }
@@ -355,6 +369,7 @@ impl ChunkSender {
     /// Records a chunk sent outside the batch path as held.
     pub fn mark_sent_out_of_band(&mut self, pos: Vector2<i32>) {
         self.pending_chunks.remove(&pos);
+        self.pending_since.remove(&pos);
         self.parked_chunks.remove(&pos);
         self.awaiting_delivery.remove(&pos);
         self.encode_failures.remove(&pos);
@@ -386,10 +401,12 @@ impl ChunkSender {
         // A Bedrock dispatch still encoding keeps its marker until it resolves
         self.parked_chunks.remove(&pos);
         self.pending_chunks.insert(pos);
+        self.pending_since.entry(pos).or_insert_with(Instant::now);
     }
 
     pub fn unload_chunk(&mut self, client: &ClientPlatform, pos: Vector2<i32>) {
         self.pending_chunks.remove(&pos);
+        self.pending_since.remove(&pos);
         self.awaiting_delivery.remove(&pos);
         self.encode_failures.remove(&pos);
         self.parked_chunks.remove(&pos);
@@ -656,6 +673,9 @@ impl ChunkSender {
                     self.awaiting_delivery.remove(&chunk.position);
                     self.sent_chunks.insert(chunk.position);
                     commit.sent.push(chunk.position);
+                    if let Some(latency) = self.take_send_latency(chunk.position) {
+                        commit.send_latencies.push(latency);
+                    }
                 }
                 Enqueued::Tracked(written) => {
                     let delivery_token = self.begin_delivery(chunk.position);
@@ -664,6 +684,9 @@ impl ChunkSender {
                         delivery_token,
                         written,
                     });
+                    if let Some(latency) = self.take_send_latency(chunk.position) {
+                        commit.send_latencies.push(latency);
+                    }
                 }
                 // Not queued (closed, buffer full) -> offered again later
                 Enqueued::Dropped => self.park(chunk.position),
@@ -749,10 +772,12 @@ impl ChunkSender {
             }
 
             let delivery_token = self.begin_delivery(candidate.position);
+            let send_latency = self.take_send_latency(candidate.position);
             dispatched_chunks.push(DispatchedChunk {
                 position: candidate.position,
                 chunk: candidate.chunk.clone(),
                 delivery_token,
+                send_latency,
             });
         }
 

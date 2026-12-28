@@ -2431,6 +2431,7 @@ impl PluginManager {
         event: E,
         handlers: &[Arc<dyn DynEventHandler>],
     ) -> E {
+        let started = std::time::Instant::now();
         let slot = Arc::new(RwLock::new(Some(event)));
 
         for handler in handlers.iter().filter(|handler| handler.is_blocking()) {
@@ -2464,7 +2465,11 @@ impl PluginManager {
         )
         .await;
 
-        slot.write().await.take().expect("dispatch owns the event")
+        let event = slot.write().await.take().expect("dispatch owns the event");
+        server
+            .metrics
+            .record_plugin_event(E::get_name_static(), started.elapsed());
+        event
     }
 
     /// Returns the event after blocking handlers and notifications have finished.

@@ -15,7 +15,6 @@ const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(900);
 #[derive(Clone, Copy, Default)]
 struct HostSample {
     process_memory: u64,
-    process_virtual_memory: u64,
     process_cpu_utilization: f64,
     process_thread_count: u64,
     system_cpu_utilization: f64,
@@ -96,7 +95,6 @@ impl HostCollector {
             );
             if let Some(process) = host.system.process(pid) {
                 sample.process_memory = process.memory();
-                sample.process_virtual_memory = process.virtual_memory();
                 let cores = self.cores.max(1) as f64;
                 sample.process_cpu_utilization = f64::from(process.cpu_usage()) / 100.0 / cores;
                 sample.process_thread_count = process
@@ -138,16 +136,6 @@ fn register_process_gauges(meter: &Meter, collector: &Arc<HostCollector>) {
         {
             let collector = Arc::clone(collector);
             move || collector.sample().process_memory
-        },
-    );
-    register_u64_gauge(
-        meter,
-        "process.memory.virtual",
-        "By",
-        "Virtual memory of the server process.",
-        {
-            let collector = Arc::clone(collector);
-            move || collector.sample().process_virtual_memory
         },
     );
     register_f64_gauge(
@@ -222,9 +210,6 @@ fn register_system_gauges(meter: &Meter, collector: &Arc<HostCollector>) {
             })
             .build();
     }
-    register_f64_gauge(meter, "system.uptime", "s", "Host uptime.", || {
-        System::uptime().map_or(0.0, |seconds| seconds as f64)
-    });
 }
 
 #[cfg(unix)]

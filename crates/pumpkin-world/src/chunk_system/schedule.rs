@@ -1066,6 +1066,7 @@ impl GenerationSchedule {
     }
 
     fn save_all_chunk(&mut self, save_proto_chunk: bool, level: &Level) {
+        let started = Instant::now();
         let mut chunks = Vec::with_capacity(self.chunk_map.len());
         let hook = level.chunk_save_hook();
 
@@ -1099,6 +1100,9 @@ impl GenerationSchedule {
         }
 
         if chunks.is_empty() {
+            if let Some(hook) = level.chunk_generation_hook() {
+                hook.on_chunk_save_request(started.elapsed());
+            }
             return;
         }
 
@@ -1124,6 +1128,9 @@ impl GenerationSchedule {
                 e.0.iter().map(|(pos, _)| *pos),
             );
             error!("Failed to send chunks to io write thread: {:?}", e);
+        }
+        if let Some(hook) = level.chunk_generation_hook() {
+            hook.on_chunk_save_request(started.elapsed());
         }
     }
 

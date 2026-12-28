@@ -351,20 +351,6 @@ fn register_world_gauges(server: &Arc<Server>, meter: &Meter) {
     register_world_gauge(
         server,
         meter,
-        "pumpkin.world.block_entities",
-        "{block_entity}",
-        "Loaded block entities in each world.",
-        |world| {
-            world
-                .block_entities
-                .iter()
-                .map(|entry| entry.value().len())
-                .sum::<usize>() as i64
-        },
-    );
-    register_world_gauge(
-        server,
-        meter,
         "pumpkin.world.chunks.loaded",
         "{chunk}",
         "Loaded chunks in each world.",
@@ -452,6 +438,14 @@ fn register_chunk_gauges(server: &Arc<Server>, meter: &Meter) {
         "{request}",
         "Pending chunk load requests.",
         |world| i64::try_from(world.level.chunk_listener.pending_requests()).unwrap_or(i64::MAX),
+    );
+    register_world_gauge(
+        server,
+        meter,
+        "pumpkin.world.save.pending",
+        "{chunk}",
+        "Chunk positions with pending disk writes.",
+        |world| i64::try_from(world.level.pending_chunk_writes()).unwrap_or(i64::MAX),
     );
 }
 
